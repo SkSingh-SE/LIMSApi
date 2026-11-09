@@ -21,7 +21,7 @@ namespace LIMSApi.Models
         public int Version { get; set; } = 1;
 
         [Required, MaxLength(50)]
-        public string Status { get; set; } = "Published"; // "Draft", "Published", "Archived"
+        public string Status { get; set; } = LayoutStatus.Published; // see LayoutStatus
 
         public bool IsDefault { get; set; } = true;
 
@@ -77,11 +77,24 @@ namespace LIMSApi.Models
         public List<TestLayoutTemplateMappingItemDto>? MappedLeafNodes { get; set; }
     }
 
+    /// <summary>Layout template lifecycle. Only Published layouts are resolved on the Result Entry screen.</summary>
+    public static class LayoutStatus
+    {
+        public const string Draft = "Draft";
+        public const string Published = "Published";
+        public const string Superseded = "Superseded";
+        public const string Archived = "Archived";
+
+        public static readonly string[] All = { Draft, Published, Superseded, Archived };
+    }
+
     public class TestLayoutTemplateMappingItemDto
     {
         public long LaboratoryTestID { get; set; }
         public long? LaboratoryTestSubGroupID { get; set; }
         public long? LaboratoryTestAnalysisTypeID { get; set; }
+        public long? TestMethodSpecificationID { get; set; }
+        public string? TestMethodName { get; set; }
         public string? LeafNode { get; set; }
         public string? UniqueKey { get; set; }
     }

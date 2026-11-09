@@ -61,6 +61,8 @@ namespace LIMSApi.Repositories
                         LaboratoryTestID = m.LaboratoryTestID,
                         LaboratoryTestSubGroupID = m.LaboratoryTestSubGroupID,
                         LaboratoryTestAnalysisTypeID = m.LaboratoryTestAnalysisTypeID,
+                        TestMethodSpecificationID = m.TestMethodSpecificationID,
+                        TestMethodName = m.TestMethodName,
                         LeafNode = m.LeafNode,
                         UniqueKey = m.LaboratoryTestAnalysisTypeID.HasValue
                             ? $"at_{m.LaboratoryTestAnalysisTypeID.Value}"
@@ -72,7 +74,7 @@ namespace LIMSApi.Repositories
             return entity;
         }
 
-        public async Task<TestLayoutTemplate?> GetLayoutByTestHierarchy(long? testId, long? subGroupId, long? analysisTypeId, string? leafNode, long? testMethodId = null, string? testMethodName = null)
+        public async Task<TestLayoutTemplate?> GetLayoutByTestHierarchy(long? testId, long? subGroupId, long? analysisTypeId, string? leafNode, long? testMethodId = null, string? testMethodName = null, bool includeDrafts = false)
         {
             if (testId.HasValue && testId.Value > 0)
             {
@@ -99,7 +101,7 @@ namespace LIMSApi.Repositories
 
                 var query = _context.TestLayoutTemplates
                     .AsNoTracking()
-                    .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode &&
+                    .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft)) &&
                                (x.LaboratoryTestID == testId.Value || mappedTemplateIds.Contains(x.ID)));
 
                 // ── TIER 1: EXACT OR MAPPED MATCH (Leaf Node + Test Method Specification) ──
@@ -125,7 +127,7 @@ namespace LIMSApi.Repositories
                     {
                         var mappedMatch = await _context.TestLayoutTemplates
                             .AsNoTracking()
-                            .FirstOrDefaultAsync(x => x.ID == mappedTemplateIdByMethod && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode);
+                            .FirstOrDefaultAsync(x => x.ID == mappedTemplateIdByMethod && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft)));
                         if (mappedMatch != null) return mappedMatch;
                     }
 
@@ -136,14 +138,14 @@ namespace LIMSApi.Repositories
                         {
                             var t5 = await _context.TestLayoutTemplates
                                 .AsNoTracking()
-                                .FirstOrDefaultAsync(x => x.ID == 5 && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode);
+                                .FirstOrDefaultAsync(x => x.ID == 5 && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft)));
                             if (t5 != null) return t5;
                         }
                         if (testMethodId == 6 || testMethodId == 10033 || testMethodId == 2 || (!string.IsNullOrEmpty(cleanMethodName) && cleanMethodName.Contains("1608")))
                         {
                             var t13 = await _context.TestLayoutTemplates
                                 .AsNoTracking()
-                                .FirstOrDefaultAsync(x => x.ID == 10013 && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode);
+                                .FirstOrDefaultAsync(x => x.ID == 10013 && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft)));
                             if (t13 != null) return t13;
                         }
                     }
@@ -218,7 +220,7 @@ namespace LIMSApi.Repositories
             // ── TIER 3: GLOBAL DEFAULT FALLBACK ──
             var globalDefault = await _context.TestLayoutTemplates
                 .AsNoTracking()
-                .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode
+                .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft))
                          && (x.IsGlobalDefault || x.LaboratoryTestID == null || x.IsDefault))
                 .OrderByDescending(x => x.IsGlobalDefault)
                 .ThenByDescending(x => x.IsDefault)
@@ -357,6 +359,39 @@ namespace LIMSApi.Repositories
             }
         }
 
+        /// <summary>
+        /// When a revision is published, every other active revision of the same layout lineage
+        /// (same LayoutCode + same target test + same test method + same global flag) becomes
+        /// Superseded and loses its default flag, so only one live revision exists per layout.
+        /// </summary>
+        public async Task SupersedeOtherRevisions(TestLayoutTemplate current)
+        {
+            if (current == null || string.IsNullOrWhiteSpace(current.LayoutCode)) return;
+
+            var others = await _context.TestLayoutTemplates
+                .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode
+                         && x.ID != current.ID
+                         && x.LayoutCode == current.LayoutCode
+                         && x.LaboratoryTestID == current.LaboratoryTestID
+                         && x.TestMethodSpecificationID == current.TestMethodSpecificationID
+                         && x.IsGlobalDefault == current.IsGlobalDefault
+                         && x.Status != LayoutStatus.Superseded)
+                .ToListAsync();
+
+            foreach (var item in others)
+            {
+                item.Status = LayoutStatus.Superseded;
+                item.IsDefault = false;
+                item.ModifiedOn = DateTime.UtcNow;
+                item.ModifiedBy = loggedInUser.EmployeeID;
+            }
+
+            if (others.Count > 0)
+            {
+                await _context.SaveChangesAsync();
+            }
+        }
+
         public async Task<List<long>> GetMappedTestIds(long templateId)
         {
             return await _context.TestLayoutTemplateMappings
@@ -365,7 +400,7 @@ namespace LIMSApi.Repositories
                 .ToListAsync();
         }
 
-        public async Task SyncMappedTests(long templateId, List<long> testIds)
+        public async Task SyncMappedTests(long templateId, List<long> testIds, long? testMethodId = null, string? testMethodName = null)
         {
             var existing = await _context.TestLayoutTemplateMappings
                 .Where(m => m.TestLayoutTemplateID == templateId && m.CompanyCode == loggedInUser.CompanyCode)
@@ -384,6 +419,8 @@ namespace LIMSApi.Repositories
                 else
                 {
                     map.IsActive = true;
+                    map.TestMethodSpecificationID = testMethodId;
+                    map.TestMethodName = testMethodName;
                     toKeep.Remove(map.LaboratoryTestID);
                 }
             }
@@ -396,6 +433,8 @@ namespace LIMSApi.Repositories
                     {
                         TestLayoutTemplateID = templateId,
                         LaboratoryTestID = newTestId,
+                        TestMethodSpecificationID = testMethodId,
+                        TestMethodName = testMethodName,
                         IsDefault = true,
                         IsActive = true,
                         CompanyCode = loggedInUser.CompanyCode,
@@ -417,6 +456,8 @@ namespace LIMSApi.Repositories
                     LaboratoryTestID = m.LaboratoryTestID,
                     LaboratoryTestSubGroupID = m.LaboratoryTestSubGroupID,
                     LaboratoryTestAnalysisTypeID = m.LaboratoryTestAnalysisTypeID,
+                    TestMethodSpecificationID = m.TestMethodSpecificationID,
+                    TestMethodName = m.TestMethodName,
                     LeafNode = m.LeafNode,
                     UniqueKey = m.LaboratoryTestAnalysisTypeID.HasValue
                         ? $"at_{m.LaboratoryTestAnalysisTypeID.Value}"
@@ -435,12 +476,18 @@ namespace LIMSApi.Repositories
 
             string GetLeafKey(long testId, long? sgId, long? atId) => $"{testId}_{sgId ?? 0}_{atId ?? 0}";
 
-            var incomingKeys = new HashSet<string>(incomingList.Select(l => GetLeafKey(l.LaboratoryTestID, l.LaboratoryTestSubGroupID, l.LaboratoryTestAnalysisTypeID)));
+            // Last incoming item wins per leaf key (carries the test method for Tier-1 resolution)
+            var incomingByKey = new Dictionary<string, TestLayoutTemplateMappingItemDto>();
+            foreach (var l in incomingList)
+            {
+                incomingByKey[GetLeafKey(l.LaboratoryTestID, l.LaboratoryTestSubGroupID, l.LaboratoryTestAnalysisTypeID)] = l;
+            }
+            var incomingKeys = new HashSet<string>(incomingByKey.Keys);
 
             foreach (var map in existing)
             {
                 var key = GetLeafKey(map.LaboratoryTestID, map.LaboratoryTestSubGroupID, map.LaboratoryTestAnalysisTypeID);
-                if (!incomingKeys.Contains(key))
+                if (!incomingByKey.TryGetValue(key, out var incoming))
                 {
                     map.IsActive = false;
                     map.ModifiedOn = DateTime.UtcNow;
@@ -449,29 +496,34 @@ namespace LIMSApi.Repositories
                 else
                 {
                     map.IsActive = true;
+                    map.LeafNode = incoming.LeafNode ?? map.LeafNode;
+                    map.TestMethodSpecificationID = incoming.TestMethodSpecificationID;
+                    map.TestMethodName = incoming.TestMethodName;
+                    map.ModifiedOn = DateTime.UtcNow;
+                    map.ModifiedBy = loggedInUser.EmployeeID;
                     incomingKeys.Remove(key);
                 }
             }
 
-            foreach (var item in incomingList)
+            foreach (var key in incomingKeys)
             {
-                var key = GetLeafKey(item.LaboratoryTestID, item.LaboratoryTestSubGroupID, item.LaboratoryTestAnalysisTypeID);
-                if (incomingKeys.Contains(key))
+                var item = incomingByKey[key];
+                if (item.LaboratoryTestID <= 0) continue;
+                await _context.TestLayoutTemplateMappings.AddAsync(new TestLayoutTemplateMapping
                 {
-                    await _context.TestLayoutTemplateMappings.AddAsync(new TestLayoutTemplateMapping
-                    {
-                        TestLayoutTemplateID = templateId,
-                        LaboratoryTestID = item.LaboratoryTestID,
-                        LaboratoryTestSubGroupID = item.LaboratoryTestSubGroupID,
-                        LaboratoryTestAnalysisTypeID = item.LaboratoryTestAnalysisTypeID,
-                        LeafNode = item.LeafNode,
-                        IsDefault = true,
-                        IsActive = true,
-                        CompanyCode = loggedInUser.CompanyCode,
-                        CreatedBy = loggedInUser.EmployeeID,
-                        CreatedOn = DateTime.UtcNow
-                    });
-                }
+                    TestLayoutTemplateID = templateId,
+                    LaboratoryTestID = item.LaboratoryTestID,
+                    LaboratoryTestSubGroupID = item.LaboratoryTestSubGroupID,
+                    LaboratoryTestAnalysisTypeID = item.LaboratoryTestAnalysisTypeID,
+                    TestMethodSpecificationID = item.TestMethodSpecificationID,
+                    TestMethodName = item.TestMethodName,
+                    LeafNode = item.LeafNode,
+                    IsDefault = true,
+                    IsActive = true,
+                    CompanyCode = loggedInUser.CompanyCode,
+                    CreatedBy = loggedInUser.EmployeeID,
+                    CreatedOn = DateTime.UtcNow
+                });
             }
 
             await _context.SaveChangesAsync();

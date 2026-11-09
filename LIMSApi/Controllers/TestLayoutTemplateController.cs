@@ -40,9 +40,11 @@ namespace LIMSApi.Controllers
             [FromQuery] long? analysisTypeId,
             [FromQuery] string? leafNode,
             [FromQuery] long? testMethodId,
-            [FromQuery] string? testMethodName)
+            [FromQuery] string? testMethodName,
+            [FromQuery] bool includeDrafts = false)
         {
-            var entity = await _service.GetLayoutByHierarchy(testId, subGroupId, analysisTypeId, leafNode, testMethodId, testMethodName);
+            // includeDrafts=true is for the Layout Studio (editing); Result Entry resolves Published layouts only
+            var entity = await _service.GetLayoutByHierarchy(testId, subGroupId, analysisTypeId, leafNode, testMethodId, testMethodName, includeDrafts);
             return entity == null ? NoContent() : Ok(entity);
         }
 
