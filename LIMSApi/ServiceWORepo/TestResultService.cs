@@ -952,7 +952,13 @@ namespace LIMSApi.ServiceWORepo
                         if (headers.Count < quantity)
                         {
                             var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
-                            var maxSeq = headers.Any() ? headers.Max(h => h.SequenceNo) : 0;
+                            // The unique index is (Sample, LabTest, Plan, Sequence) and ignores TestID/IsActive, so the next
+                            // sequence must be taken over every row with that key, not just the rows matched above.
+                            var maxSeq = await _db.TestResultHeaders
+                                .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == plan.ID)
+                                .Select(h => (int?)h.SequenceNo)
+                                .MaxAsync() ?? 0;
+                            var seqOffset = headers.Count;
 
                             for (int i = headers.Count; i < quantity; i++)
                             {
@@ -962,7 +968,7 @@ namespace LIMSApi.ServiceWORepo
                                     LaboratoryTestID = rootLabTestId,
                                     TestID = labTestId,
                                     TestPlanID = plan.ID,
-                                    SequenceNo = maxSeq + (i - headers.Count) + 1,
+                                    SequenceNo = maxSeq + (i - seqOffset) + 1,
                                     CreatedBy = loggedInUser.EmployeeID,
                                     CreatedOn = DateTime.UtcNow,
                                     Status = "Pending"
@@ -1989,6 +1995,12 @@ namespace LIMSApi.ServiceWORepo
                     var headersToCreate = quantity - existingCount;
                     if (headersToCreate <= 0) continue;
 
+                    // Next sequence over every row with the unique key (Sample, LabTest, Plan), including other methods and inactive rows
+                    var baseSeq = await _db.TestResultHeaders
+                        .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == planId)
+                        .Select(h => (int?)h.SequenceNo)
+                        .MaxAsync() ?? 0;
+
                     // Build parameters using ISO 17025 hybrid approach
                     var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
 
@@ -2000,7 +2012,7 @@ namespace LIMSApi.ServiceWORepo
                             LaboratoryTestID = rootLabTestId,
                             TestID = method.LaboratoryTestID,
                             TestPlanID = planId,
-                            SequenceNo = existingCount + i + 1, // Specimen number (1-based)
+                            SequenceNo = baseSeq + i + 1, // Next free specimen number for this key
                             CreatedBy = loggedInUser.EmployeeID,
                             CreatedOn = DateTime.UtcNow,
                             Status = "Pending"
