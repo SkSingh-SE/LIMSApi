@@ -196,9 +196,9 @@ public static class DataSeeder
             (N'Lab Score Master',    NULL, N'/nabl/lab-score',    NULL, N'User Management'),
             -- ══ Level 1: Testing ══
             (N'Testing Dashboard',  NULL, N'/testing/dashboard',   NULL, N'Testing'),
-            (N'Perform Test',       NULL, N'/testing/perform/:id', NULL, N'Testing'),
+            (N'Perform Test',       NULL, N'/test-result/entry/:sampleId', NULL, N'Testing'),
             (N'Long Term Tracking', NULL, N'/testing/longterm',    NULL, N'Testing'),
-            (N'Test Results',       NULL, N'/testing/results/:id', NULL, N'Testing'),
+            (N'Test Results',       NULL, N'/test-result/entry/:sampleId', NULL, N'Testing'),
             -- ══ Level 1: Configuration ══
             (N'Configuration Manager', NULL, N'/config',          NULL, N'Configuration'),
             (N'Menu Management',       NULL, N'/menu',            NULL, N'Configuration'),
