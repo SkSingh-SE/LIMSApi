@@ -6,6 +6,7 @@ using LIMSApi.Helpers.StatusFlow;
 using LIMSApi.Models;
 using LIMSApi.Services;
 using LIMSApi.Services.Interface;
+using LIMSApi.Repositories.Interface;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using MimeKit;
@@ -25,8 +26,9 @@ namespace LIMSApi.ServiceWORepo
         private readonly ILogger<TestResultService> _logger;
         private readonly INablScopeValidationService _nablScopeService;
         private readonly IReportAutoGenerationService _reportAutoGenService;
+        private readonly ITestLayoutTemplateRepository _layoutRepo;
 
-        public TestResultService(LIMSContext db, FormulaEvaluator formulaEvaluator, IFileUploadService fileUploadService, IWorkflowService workflowService, ISampleStatusService sampleStatusService, Services.Interface.IPriceCalculationService priceCalculationService, ILogger<TestResultService> logger, INablScopeValidationService nablScopeService, IReportAutoGenerationService reportAutoGenService)
+        public TestResultService(LIMSContext db, FormulaEvaluator formulaEvaluator, IFileUploadService fileUploadService, IWorkflowService workflowService, ISampleStatusService sampleStatusService, Services.Interface.IPriceCalculationService priceCalculationService, ILogger<TestResultService> logger, INablScopeValidationService nablScopeService, IReportAutoGenerationService reportAutoGenService, ITestLayoutTemplateRepository layoutRepo)
         {
             _db = db;
             _formulaEvaluator = formulaEvaluator;
@@ -38,6 +40,7 @@ namespace LIMSApi.ServiceWORepo
             _logger = logger;
             _nablScopeService = nablScopeService;
             _reportAutoGenService = reportAutoGenService;
+            _layoutRepo = layoutRepo;
         }
 
 
@@ -322,14 +325,8 @@ namespace LIMSApi.ServiceWORepo
                 }
                 else if (!header.LayoutTemplateId.HasValue || header.LayoutTemplateId <= 0)
                 {
-                    var resolvedLayout = await _db.TestLayoutTemplates
-                        .AsNoTracking()
-                        .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode
-                                 && (x.LaboratoryTestID == header.LaboratoryTestID || x.IsGlobalDefault || x.IsDefault))
-                        .OrderByDescending(x => x.LaboratoryTestID == header.LaboratoryTestID)
-                        .ThenByDescending(x => x.IsGlobalDefault)
-                        .ThenByDescending(x => x.ID)
-                        .FirstOrDefaultAsync();
+                    // Same cascade as the result screen (Published only; Global only if IsGlobalDefault)
+                    var resolvedLayout = await _layoutRepo.GetLayoutByTestHierarchy(header.LaboratoryTestID, null, null, null);
 
                     if (resolvedLayout != null)
                     {
@@ -425,23 +422,23 @@ namespace LIMSApi.ServiceWORepo
                 await _db.SaveChangesAsync();
 
                 // Synchronize hybrid child collections
-                if (g.Readings != null && g.Readings.Any())
+                if (g.Readings != null)
                 {
                     await SyncReadingsAsync(header.ID, g.Readings);
                 }
-                if (g.Locations != null && g.Locations.Any())
+                if (g.Locations != null)
                 {
                     await SyncLocationsAsync(header.ID, g.Locations);
                 }
-                if (g.TraversePoints != null && g.TraversePoints.Any())
+                if (g.TraversePoints != null)
                 {
                     await SyncTraversePointsAsync(header.ID, g.TraversePoints);
                 }
-                if (g.Checklist != null && g.Checklist.Any())
+                if (g.Checklist != null)
                 {
                     await SyncChecklistItemsAsync(header.ID, g.Checklist);
                 }
-                if (g.Observations != null && g.Observations.Any())
+                if (g.Observations != null)
                 {
                     await SyncObservationsAsync(header.ID, g.Observations);
                 }
@@ -4889,6 +4886,15 @@ namespace LIMSApi.ServiceWORepo
                 .Where(r => r.TestResultHeaderID == headerId && r.IsActive)
                 .ToListAsync();
 
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
+
             var headerParams = await _db.TestResultParameters
                 .Where(p => p.TestResultHeaderID == headerId)
                 .ToListAsync();
@@ -4959,6 +4965,15 @@ namespace LIMSApi.ServiceWORepo
                 .Where(l => l.TestResultHeaderID == headerId && l.IsActive)
                 .ToListAsync();
 
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
+
             foreach (var dto in dtos)
             {
                 if (dto.Id > 0)
@@ -5004,6 +5019,15 @@ namespace LIMSApi.ServiceWORepo
                 .Where(t => t.TestResultHeaderID == headerId && t.IsActive)
                 .ToListAsync();
 
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
+
             foreach (var dto in dtos)
             {
                 if (dto.Id > 0)
@@ -5047,6 +5071,15 @@ namespace LIMSApi.ServiceWORepo
             var existing = await _db.TestResultChecklistItems
                 .Where(c => c.TestResultHeaderID == headerId && c.IsActive)
                 .ToListAsync();
+
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
 
             foreach (var dto in dtos)
             {
@@ -5093,6 +5126,15 @@ namespace LIMSApi.ServiceWORepo
             var existing = await _db.TestResultObservations
                 .Where(o => o.TestResultHeaderID == headerId && o.IsActive)
                 .ToListAsync();
+
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
 
             foreach (var dto in dtos)
             {

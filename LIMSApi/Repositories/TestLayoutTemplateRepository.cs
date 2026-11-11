@@ -221,7 +221,7 @@ namespace LIMSApi.Repositories
             var globalDefault = await _context.TestLayoutTemplates
                 .AsNoTracking()
                 .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft))
-                         && (x.IsGlobalDefault || x.LaboratoryTestID == null || x.IsDefault))
+                         && x.IsGlobalDefault)
                 .OrderByDescending(x => x.IsGlobalDefault)
                 .ThenByDescending(x => x.IsDefault)
                 .ThenByDescending(x => x.ID)

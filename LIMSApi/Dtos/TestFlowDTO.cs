@@ -62,11 +62,11 @@ namespace LIMSApi.Dtos
         public byte[]? RowVersion { get; set; }
 
         public List<TestResultParameterDto> Parameters { get; set; } = new();
-        public List<TestResultReadingDto> Readings { get; set; } = new();
-        public List<TestResultLocationDto> Locations { get; set; } = new();
-        public List<TestResultTraversePointDto> TraversePoints { get; set; } = new();
-        public List<TestResultChecklistItemDto> Checklist { get; set; } = new();
-        public List<TestResultObservationDto> Observations { get; set; } = new();
+        public List<TestResultReadingDto>? Readings { get; set; }
+        public List<TestResultLocationDto>? Locations { get; set; }
+        public List<TestResultTraversePointDto>? TraversePoints { get; set; }
+        public List<TestResultChecklistItemDto>? Checklist { get; set; }
+        public List<TestResultObservationDto>? Observations { get; set; }
     }
     public class TestResultParameterDto
     {
