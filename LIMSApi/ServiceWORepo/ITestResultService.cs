@@ -24,7 +24,7 @@ namespace LIMSApi.ServiceWORepo
         // -------------------------------------------------------------
         // Save Complete Result Payload (General + Chemical)
         // -------------------------------------------------------------
-        Task SaveTestResult(TestResultSaveDto dto);
+        Task<List<SavedTestResultGroupDto>> SaveTestResult(TestResultSaveDto dto);
 
         // -------------------------------------------------------------
         // Update Single Parameter (Inline update)

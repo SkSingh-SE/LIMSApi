@@ -184,16 +184,18 @@ namespace LIMSApi.ServiceWORepo
                 filter.PageSize
             );
         }
-        public async Task SaveTestResult(TestResultSaveDto dto)
+        public async Task<List<SavedTestResultGroupDto>> SaveTestResult(TestResultSaveDto dto)
         {
             if (dto == null)
                 throw new ArgumentException("Payload cannot be blank.");
 
+            // One entry per saved test (general tests first, then chemical), each with the row IDs in payload order
+            var saved = new List<SavedTestResultGroupDto>();
             await using var trx = await _db.Database.BeginTransactionAsync();
             try
             {
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests);
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests, saved);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests, saved);
 
                 await _db.SaveChangesAsync();
 
@@ -202,6 +204,7 @@ namespace LIMSApi.ServiceWORepo
                 await PersistNablScopeResults(dto.ChemicalTests);
 
                 await trx.CommitAsync();
+                return saved;
             }
             catch (Exception ex)
             {
@@ -259,7 +262,7 @@ namespace LIMSApi.ServiceWORepo
                 }
             }
         }
-        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups)
+        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups, List<SavedTestResultGroupDto>? saved = null)
         {
             if (groups == null) return;
 
@@ -370,17 +373,17 @@ namespace LIMSApi.ServiceWORepo
                     header.RetestReasonCode = g.RetestReasonCode;
                 }
 
-                // Save parameter values
+                // Save parameter values.
+                // Rows with a known ID are updated. Rows with ID 0 (added on the screen) or an ID that is not in
+                // this header are always inserted, so a row added by the user is never dropped and never written
+                // over another row. The saved IDs are returned in payload order so the screen can keep them.
+                var savedRows = new List<TestResultParameter>();
                 foreach (var p in g.Parameters)
                 {
-                    TestResultParameter param;
+                    TestResultParameter? param = p.Id > 0 ? header.Parameters.FirstOrDefault(x => x.ID == p.Id) : null;
+                    bool isExistingRow = param != null;
 
-                    if (p.Id > 0)
-                    {
-                        param = header.Parameters.FirstOrDefault(x => x.ID == p.Id);
-                        if (param == null) continue;
-                    }
-                    else
+                    if (param == null)
                     {
                         param = new TestResultParameter
                         {
@@ -389,6 +392,7 @@ namespace LIMSApi.ServiceWORepo
                         };
                         header.Parameters.Add(param);
                     }
+                    savedRows.Add(param);
 
                     param.ParameterName = p.ParameterName;
                     param.Unit = p.Unit ?? string.Empty;
@@ -411,7 +415,7 @@ namespace LIMSApi.ServiceWORepo
 
                     // Audit parameter value change
                     var newVal = p.Value.HasValue ? Convert.ToDecimal(p.Value) : (decimal?)null;
-                    if (p.Id > 0 && param.Value != newVal)
+                    if (isExistingRow && param.Value != newVal)
                     {
                         await LogAuditInternalAsync(header.ID, "TestResultParameter", param.ID, "Value", param.Value?.ToString(), newVal?.ToString(), p.Remarks);
                     }
@@ -433,6 +437,13 @@ namespace LIMSApi.ServiceWORepo
 
                 // HIGH #12: Flush changes before recalculation so it sees latest values
                 await _db.SaveChangesAsync();
+
+                // New rows have their IDs now; report them in payload order
+                saved?.Add(new SavedTestResultGroupDto
+                {
+                    HeaderId = header.ID,
+                    ParameterIds = savedRows.Select(r => r.ID).ToList()
+                });
 
                 // Synchronize hybrid child collections
                 if (g.Readings != null)

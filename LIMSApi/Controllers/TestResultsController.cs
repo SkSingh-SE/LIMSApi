@@ -88,8 +88,8 @@ namespace LIMSApi.Controllers
         [RequirePermission(Permissions.Testing.SaveResult)]
         public async Task<IActionResult> SaveTestResult(TestResultSaveDto dto)
         {
-            await _service.SaveTestResult(dto);
-            return Ok(new { Success = true, Message = "Test saved successfully" });
+            var saved = await _service.SaveTestResult(dto);
+            return Ok(new { Success = true, Message = "Test saved successfully", Saved = saved });
         }
 
         // =============================================================

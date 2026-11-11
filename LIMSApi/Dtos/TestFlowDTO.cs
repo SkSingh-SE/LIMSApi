@@ -81,6 +81,13 @@ namespace LIMSApi.Dtos
         public List<TestResultChecklistItemDto>? Checklist { get; set; }
         public List<TestResultObservationDto>? Observations { get; set; }
     }
+    /// <summary>Result of a save for one test: the header ID and the saved row IDs in the order they were sent.</summary>
+    public class SavedTestResultGroupDto
+    {
+        public long HeaderId { get; set; }
+        public List<long> ParameterIds { get; set; } = new();
+    }
+
     public class TestResultParameterDto
     {
         public long Id { get; set; }                 // TestResultParameter.ID
