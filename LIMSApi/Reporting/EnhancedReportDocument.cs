@@ -548,6 +548,19 @@ namespace LIMSApi.Reporting
                         });
                 }
 
+                // Selected specification conditions (Dimensional Factor, Heat Treatment, ...)
+                if (section.Conditions?.Any() == true)
+                {
+                    col.Item()
+                        .PaddingHorizontal(CellPadding).PaddingVertical(1)
+                        .Text(t =>
+                        {
+                            t.Span("Conditions: ").FontSize(FontLabel).Bold();
+                            t.Span(string.Join("  |  ", section.Conditions.Select(c => $"{c.Label}: {c.Value}")))
+                                .FontSize(FontTableCell);
+                        });
+                }
+
                 // Parameters table
                 if (!section.Parameters.Any())
                 {

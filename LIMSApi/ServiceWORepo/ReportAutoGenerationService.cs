@@ -126,6 +126,12 @@ namespace LIMSApi.ServiceWORepo
                 .Include(h => h.Images)
                 .Include(h => h.LaboratoryTest)
                     .ThenInclude(lt => lt.LabDepartment)
+                .Include(h => h.SpecDimensionalFactor).ThenInclude(df => df!.ParameterUnit)
+                .Include(h => h.SpecHeatTreatment)
+                .Include(h => h.SpecProductCondition1)
+                .Include(h => h.SpecProductCondition2)
+                .Include(h => h.SpecProductSize)
+                .Include(h => h.SpecSpecimenOrientation)
                 .Where(h => h.SampleID == sampleId && h.IsActive)
                 .OrderBy(h => h.LaboratoryTest.Name)
                 .ToListAsync();
@@ -169,6 +175,7 @@ namespace LIMSApi.ServiceWORepo
                         .FirstOrDefault(m => !string.IsNullOrEmpty(m))
                         ?? header.LaboratoryTest?.Name,
                     DateOfTesting = header.CompletedAt?.ToString("dd-MM-yyyy") ?? "",
+                    Conditions = SpecConditionsFormatter.Build(header),
                     Parameters = header.Parameters
                         .OrderBy(p => p.ID)
                         .Select(p => new ReportDataParameter

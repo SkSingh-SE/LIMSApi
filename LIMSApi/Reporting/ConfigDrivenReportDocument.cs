@@ -424,6 +424,20 @@ namespace LIMSApi.Reporting
                                 if (!string.IsNullOrWhiteSpace(section.DateOfTesting))
                                     text.Span($"  |  Date: {section.DateOfTesting}").FontSize(FontTableCell);
                             });
+
+                        // Selected specification conditions
+                        if (section.Conditions?.Any() == true)
+                        {
+                            col.Item()
+                                .Border(CellBorderWidth).BorderColor(BorderColor)
+                                .Padding(CellPadding)
+                                .Text(text =>
+                                {
+                                    text.Span("Conditions: ").FontSize(FontLabel).Bold();
+                                    text.Span(string.Join("  |  ", section.Conditions.Select(c => $"{c.Label}: {c.Value}")))
+                                        .FontSize(FontTableCell);
+                                });
+                        }
                     }
 
                     // Result table

@@ -129,8 +129,22 @@ namespace LIMSApi.Dtos
         /// <summary>Date test was completed (formatted string)</summary>
         public string? DateOfTesting { get; set; }
 
+        /// <summary>
+        /// Specification conditions chosen on the result-entry screen for this test
+        /// (Dimensional Factor, Heat Treatment, Product Condition, Test Condition, Product Size, Orientation).
+        /// Empty when nothing was selected.
+        /// </summary>
+        public List<ReportDataCondition> Conditions { get; set; } = new();
+
         public List<ReportDataParameter> Parameters { get; set; } = new();
         public List<ReportDataImage> Images { get; set; } = new();
+    }
+
+    /// <summary>One label/value pair of a selected specification condition.</summary>
+    public class ReportDataCondition
+    {
+        public string Label { get; set; } = string.Empty;
+        public string Value { get; set; } = string.Empty;
     }
 
     /// <summary>
