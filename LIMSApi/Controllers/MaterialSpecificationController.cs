@@ -182,5 +182,72 @@ namespace LIMSApi.Controllers
                 .ToListAsync();
             return Ok(lines);
         }
+
+        /// <summary>
+        /// Condition options for the result-entry left rail: every specification line of the grade(s)
+        /// that applies to this test (and method), with display names. The UI derives its dropdowns
+        /// (Dimensional Factor + limit, Heat Treatment, Product Condition 1+2, Test Condition,
+        /// Product Size, Orientation) only from these lines, so only valid combinations appear.
+        /// A line with no test / no method mapping is treated as a wildcard.
+        /// </summary>
+        [HttpGet("condition-options")]
+        public async Task<IActionResult> GetConditionOptions(
+            [FromQuery] long gradeId,
+            [FromQuery] long? gradeId2 = null,
+            [FromQuery] long? laboratoryTestId = null,
+            [FromQuery] long? testMethodId = null)
+        {
+            var gradeIds = new List<long> { gradeId };
+            if (gradeId2.HasValue && gradeId2 > 0) gradeIds.Add(gradeId2.Value);
+
+            var query = _context.SpecificationLines
+                .AsNoTracking()
+                .Where(l => l.SpecificationGradeID.HasValue && gradeIds.Contains(l.SpecificationGradeID.Value));
+
+            if (laboratoryTestId.HasValue && laboratoryTestId > 0)
+                query = query.Where(l => l.LaboratoryTestID == null || l.LaboratoryTestID == laboratoryTestId);
+
+            if (testMethodId.HasValue && testMethodId > 0)
+                query = query.Where(l => !l.TestMethodMappings.Any() || l.TestMethodMappings.Any(m => m.TestMethodSpecificationID == testMethodId));
+
+            var lines = await query
+                .Select(l => new
+                {
+                    SpecificationLineID = l.ID,
+                    l.ParameterID,
+                    ParameterName = l.Parameter != null ? l.Parameter.Name : null,
+                    UnitName = l.ParameterUnit != null ? l.ParameterUnit.Name : null,
+                    l.MinValue,
+                    l.MaxValue,
+                    l.MinTolerance,
+                    l.MaxTolerance,
+                    l.Equation,
+                    AcceptanceCriteria = l.Notes,
+                    l.LaboratoryTestID,
+                    l.DimensionalFactorID,
+                    DimensionalFactorName = l.DimensionalFactor != null ? l.DimensionalFactor.Name : null,
+                    DimensionalFactorUnit = l.DimensionalFactor != null && l.DimensionalFactor.ParameterUnit != null ? l.DimensionalFactor.ParameterUnit.Name : null,
+                    l.LowerLimitValue,
+                    l.LowerLimitDecimalValue,
+                    l.UpperLimitValue,
+                    l.UpperLimitDecimalValue,
+                    l.HeatTreatmentID,
+                    HeatTreatmentName = l.HeatTreatment != null ? l.HeatTreatment.Name : null,
+                    l.ProductConditionID1,
+                    ProductConditionName1 = _context.ProductConditionMasters.Where(p => p.ID == l.ProductConditionID1).Select(p => p.Name).FirstOrDefault(),
+                    l.ProductConditionID2,
+                    ProductConditionName2 = _context.ProductConditionMasters.Where(p => p.ID == l.ProductConditionID2).Select(p => p.Name).FirstOrDefault(),
+                    l.ProductSizeMasterID,
+                    ProductSizeName = l.ProductSizeMaster != null ? l.ProductSizeMaster.DisplayName : null,
+                    l.TestCondition,
+                    l.TestNote,
+                    l.SpecimenOrientationID,
+                    SpecimenOrientationName = l.SpecimenOrientation != null ? l.SpecimenOrientation.Name : null,
+                    l.Type
+                })
+                .ToListAsync();
+
+            return Ok(lines);
+        }
     }
 }
