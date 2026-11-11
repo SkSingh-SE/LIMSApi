@@ -58,6 +58,19 @@ namespace LIMSApi.Dtos
         // UI transient state & SVG curves
         public string? ExecutionExtraJson { get; set; }
 
+        // Specification conditions chosen on the left rail
+        public long? SpecDimensionalFactorID { get; set; }
+        public string? SpecDimLowerSymbol { get; set; }
+        public decimal? SpecDimLowerValue { get; set; }
+        public string? SpecDimUpperSymbol { get; set; }
+        public decimal? SpecDimUpperValue { get; set; }
+        public long? SpecHeatTreatmentID { get; set; }
+        public long? SpecProductConditionID1 { get; set; }
+        public long? SpecProductConditionID2 { get; set; }
+        public long? SpecProductSizeMasterID { get; set; }
+        public string? SpecTestCondition { get; set; }
+        public long? SpecSpecimenOrientationID { get; set; }
+
         // Concurrency token
         public byte[]? RowVersion { get; set; }
 

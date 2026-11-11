@@ -2315,7 +2315,6 @@ namespace LIMSApi.Migrations
                         .HasColumnType("bigint");
 
                     b.Property<string>("FactorType")
-                        .IsRequired()
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
 
@@ -18193,6 +18192,13 @@ namespace LIMSApi.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("nvarchar(20)");
 
+                    b.Property<long?>("TestMethodSpecificationID")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("TestStandardName")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.HasKey("ID");
 
                     b.HasIndex("Code")
@@ -19568,6 +19574,42 @@ namespace LIMSApi.Migrations
                     b.Property<int>("SequenceNo")
                         .HasColumnType("int");
 
+                    b.Property<string>("SpecDimLowerSymbol")
+                        .HasMaxLength(10)
+                        .HasColumnType("nvarchar(10)");
+
+                    b.Property<decimal?>("SpecDimLowerValue")
+                        .HasColumnType("decimal(18,6)");
+
+                    b.Property<string>("SpecDimUpperSymbol")
+                        .HasMaxLength(10)
+                        .HasColumnType("nvarchar(10)");
+
+                    b.Property<decimal?>("SpecDimUpperValue")
+                        .HasColumnType("decimal(18,6)");
+
+                    b.Property<long?>("SpecDimensionalFactorID")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("SpecHeatTreatmentID")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("SpecProductConditionID1")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("SpecProductConditionID2")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("SpecProductSizeMasterID")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("SpecSpecimenOrientationID")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("SpecTestCondition")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
                     b.Property<DateTime?>("StartedAt")
                         .HasColumnType("datetime2");
 
@@ -19602,6 +19644,18 @@ namespace LIMSApi.Migrations
                     b.HasIndex("LayoutTemplateId");
 
                     b.HasIndex("RetestOfHeaderId");
+
+                    b.HasIndex("SpecDimensionalFactorID");
+
+                    b.HasIndex("SpecHeatTreatmentID");
+
+                    b.HasIndex("SpecProductConditionID1");
+
+                    b.HasIndex("SpecProductConditionID2");
+
+                    b.HasIndex("SpecProductSizeMasterID");
+
+                    b.HasIndex("SpecSpecimenOrientationID");
 
                     b.HasIndex("SampleID", "LaboratoryTestID", "TestPlanID")
                         .HasFilter("[IsActive] = 1");
@@ -23858,6 +23912,30 @@ namespace LIMSApi.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("LIMSApi.Models.DimensionalFactorMaster", "SpecDimensionalFactor")
+                        .WithMany()
+                        .HasForeignKey("SpecDimensionalFactorID");
+
+                    b.HasOne("LIMSApi.Models.HeatTreatmentMaster", "SpecHeatTreatment")
+                        .WithMany()
+                        .HasForeignKey("SpecHeatTreatmentID");
+
+                    b.HasOne("LIMSApi.Models.ProductConditionMaster", "SpecProductCondition1")
+                        .WithMany()
+                        .HasForeignKey("SpecProductConditionID1");
+
+                    b.HasOne("LIMSApi.Models.ProductConditionMaster", "SpecProductCondition2")
+                        .WithMany()
+                        .HasForeignKey("SpecProductConditionID2");
+
+                    b.HasOne("LIMSApi.Models.ProductSizeMaster", "SpecProductSize")
+                        .WithMany()
+                        .HasForeignKey("SpecProductSizeMasterID");
+
+                    b.HasOne("LIMSApi.Models.SpecimenOrientationMaster", "SpecSpecimenOrientation")
+                        .WithMany()
+                        .HasForeignKey("SpecSpecimenOrientationID");
+
                     b.Navigation("LaboratoryTest");
 
                     b.Navigation("LayoutTemplate");
@@ -23865,6 +23943,18 @@ namespace LIMSApi.Migrations
                     b.Navigation("RetestOfHeader");
 
                     b.Navigation("Sample");
+
+                    b.Navigation("SpecDimensionalFactor");
+
+                    b.Navigation("SpecHeatTreatment");
+
+                    b.Navigation("SpecProductCondition1");
+
+                    b.Navigation("SpecProductCondition2");
+
+                    b.Navigation("SpecProductSize");
+
+                    b.Navigation("SpecSpecimenOrientation");
                 });
 
             modelBuilder.Entity("LIMSApi.Models.TestResultImage", b =>

@@ -336,6 +336,19 @@ namespace LIMSApi.ServiceWORepo
                     }
                 }
 
+                // Specification conditions (left rail): always overwrite so a cleared selection is cleared
+                header.SpecDimensionalFactorID = g.SpecDimensionalFactorID;
+                header.SpecDimLowerSymbol = g.SpecDimLowerSymbol;
+                header.SpecDimLowerValue = g.SpecDimLowerValue;
+                header.SpecDimUpperSymbol = g.SpecDimUpperSymbol;
+                header.SpecDimUpperValue = g.SpecDimUpperValue;
+                header.SpecHeatTreatmentID = g.SpecHeatTreatmentID;
+                header.SpecProductConditionID1 = g.SpecProductConditionID1;
+                header.SpecProductConditionID2 = g.SpecProductConditionID2;
+                header.SpecProductSizeMasterID = g.SpecProductSizeMasterID;
+                header.SpecTestCondition = g.SpecTestCondition;
+                header.SpecSpecimenOrientationID = g.SpecSpecimenOrientationID;
+
                 if (!string.IsNullOrEmpty(g.ExecutionExtraJson))
                 {
                     header.ExecutionExtraJson = g.ExecutionExtraJson;
@@ -1153,6 +1166,17 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                specDimensionalFactorID = header.SpecDimensionalFactorID,
+                                specDimLowerSymbol = header.SpecDimLowerSymbol,
+                                specDimLowerValue = header.SpecDimLowerValue,
+                                specDimUpperSymbol = header.SpecDimUpperSymbol,
+                                specDimUpperValue = header.SpecDimUpperValue,
+                                specHeatTreatmentID = header.SpecHeatTreatmentID,
+                                specProductConditionID1 = header.SpecProductConditionID1,
+                                specProductConditionID2 = header.SpecProductConditionID2,
+                                specProductSizeMasterID = header.SpecProductSizeMasterID,
+                                specTestCondition = header.SpecTestCondition,
+                                specSpecimenOrientationID = header.SpecSpecimenOrientationID,
                                 retestOfHeaderId = header.RetestOfHeaderId,
                                 retestReasonCode = header.RetestReasonCode,
                                 readings = hybridGen.readings,
@@ -1322,6 +1346,17 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                specDimensionalFactorID = header.SpecDimensionalFactorID,
+                                specDimLowerSymbol = header.SpecDimLowerSymbol,
+                                specDimLowerValue = header.SpecDimLowerValue,
+                                specDimUpperSymbol = header.SpecDimUpperSymbol,
+                                specDimUpperValue = header.SpecDimUpperValue,
+                                specHeatTreatmentID = header.SpecHeatTreatmentID,
+                                specProductConditionID1 = header.SpecProductConditionID1,
+                                specProductConditionID2 = header.SpecProductConditionID2,
+                                specProductSizeMasterID = header.SpecProductSizeMasterID,
+                                specTestCondition = header.SpecTestCondition,
+                                specSpecimenOrientationID = header.SpecSpecimenOrientationID,
                                 retestOfHeaderId = header.RetestOfHeaderId,
                                 retestReasonCode = header.RetestReasonCode,
                                 readings = hybridChem.readings,
@@ -3393,6 +3428,49 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================================
         //  GET PARAMETERS FOR TEST METHOD (WITH MATCHED SPEC RANGES)
         // =====================================================================
+        /// <summary>
+        /// Picks the specification line whose conditions (dimensional factor + limit, heat treatment,
+        /// product condition 1/2, test condition, product size, orientation) match what was selected on the
+        /// header. A line that leaves a condition empty is a wildcard. The line with the most matching
+        /// conditions wins; with nothing selected the first line is kept (same as before).
+        /// </summary>
+        private static SpecificationLine? PickMostSpecificSpecLine(IEnumerable<SpecificationLine> candidates, TestResultHeader header)
+        {
+            SpecificationLine? best = null;
+            var bestScore = -1;
+            foreach (var l in candidates)
+            {
+                var score = 0;
+                var ok = true;
+
+                void Check(bool lineHasValue, bool selected, bool equal)
+                {
+                    if (!lineHasValue) return;      // wildcard on the line
+                    if (!selected) return;          // nothing selected for this condition yet
+                    if (equal) score++; else ok = false;
+                }
+
+                Check(l.DimensionalFactorID.HasValue, header.SpecDimensionalFactorID.HasValue,
+                    l.DimensionalFactorID == header.SpecDimensionalFactorID
+                    && (l.LowerLimitValue ?? "") == (header.SpecDimLowerSymbol ?? "")
+                    && l.LowerLimitDecimalValue == header.SpecDimLowerValue
+                    && (l.UpperLimitValue ?? "") == (header.SpecDimUpperSymbol ?? "")
+                    && l.UpperLimitDecimalValue == header.SpecDimUpperValue);
+                Check(l.HeatTreatmentID.HasValue, header.SpecHeatTreatmentID.HasValue, l.HeatTreatmentID == header.SpecHeatTreatmentID);
+                Check(l.ProductConditionID1.HasValue || l.ProductConditionID2.HasValue,
+                    header.SpecProductConditionID1.HasValue || header.SpecProductConditionID2.HasValue,
+                    l.ProductConditionID1 == header.SpecProductConditionID1 && l.ProductConditionID2 == header.SpecProductConditionID2);
+                Check(!string.IsNullOrWhiteSpace(l.TestCondition), !string.IsNullOrWhiteSpace(header.SpecTestCondition),
+                    string.Equals(l.TestCondition?.Trim(), header.SpecTestCondition?.Trim(), StringComparison.OrdinalIgnoreCase));
+                Check(l.ProductSizeMasterID.HasValue, header.SpecProductSizeMasterID.HasValue, l.ProductSizeMasterID == header.SpecProductSizeMasterID);
+                Check(l.SpecimenOrientationID.HasValue, header.SpecSpecimenOrientationID.HasValue, l.SpecimenOrientationID == header.SpecSpecimenOrientationID);
+
+                if (!ok) continue;
+                if (score > bestScore) { best = l; bestScore = score; }
+            }
+            return best;
+        }
+
         public async Task<List<MethodParameterForHeaderDto>> GetMethodParametersForHeader(long headerId, long methodOrVersionId)
         {
             var header = await _db.TestResultHeaders
@@ -3534,13 +3612,13 @@ namespace LIMSApi.ServiceWORepo
                 SpecificationLine? matchedLine = null;
                 foreach (var gradeId in candidateSpecGradeIds)
                 {
-                    matchedLine = specLines.FirstOrDefault(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == vp.ParameterID);
+                    matchedLine = PickMostSpecificSpecLine(specLines.Where(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == vp.ParameterID), header);
                     if (matchedLine != null) break;
                 }
 
                 if (matchedLine == null && candidateSpecGradeIds.Any())
                 {
-                    matchedLine = specLines.FirstOrDefault(sl => sl.ParameterID == vp.ParameterID);
+                    matchedLine = PickMostSpecificSpecLine(specLines.Where(sl => sl.ParameterID == vp.ParameterID), header);
                 }
 
                 var unit = vp.ParameterUnit?.Name
@@ -3696,9 +3774,11 @@ namespace LIMSApi.ServiceWORepo
             {
                 foreach (var gradeId in candidateSpecGradeIds)
                 {
-                    specLine = await _db.SpecificationLines
+                    var gradeLines = await _db.SpecificationLines
                         .Include(sl => sl.ParameterUnit)
-                        .FirstOrDefaultAsync(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == dto.ParameterID);
+                        .Where(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == dto.ParameterID)
+                        .ToListAsync();
+                    specLine = PickMostSpecificSpecLine(gradeLines, header);
                     if (specLine != null) break;
                 }
             }
