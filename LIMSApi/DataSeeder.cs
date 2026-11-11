@@ -354,6 +354,10 @@ public static class DataSeeder
                 SET @Pass = @Pass + 1;
             END;
 
+            -- Migrate existing installs: result-entry now has a single route
+            UPDATE MenuMasters SET Route = N'/test-result/entry/:sampleId'
+            WHERE Route IN (N'/testing/perform/:id', N'/testing/results/:id', N'/test-result/entry/:id');
+
             DROP TABLE #Menus;
         END
         ");
