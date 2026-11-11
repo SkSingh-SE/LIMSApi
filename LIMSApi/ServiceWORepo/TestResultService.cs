@@ -282,6 +282,9 @@ namespace LIMSApi.ServiceWORepo
                     var blockedStatuses = new[] { "Verified", "PendingVerification" };
                     if (blockedStatuses.Contains(header.Status))
                         throw new InvalidOperationException($"Cannot save results — test is in '{header.Status}' status. Reject verification first to make changes.");
+
+                    header.ModifiedBy = loggedInUser.EmployeeID;
+                    header.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
@@ -412,6 +415,10 @@ namespace LIMSApi.ServiceWORepo
                     param.ConvertedValue = p.ConvertedValue;
                     param.SelectedUnit = p.SelectedUnit;
                     param.TestMethodUsed = p.TestMethodUsed;
+                    if (p.SpecimenIndex.HasValue)
+                    {
+                        param.SpecimenIndex = Math.Max(0, p.SpecimenIndex.Value);
+                    }
 
                     // Audit parameter value change
                     var newVal = p.Value.HasValue ? Convert.ToDecimal(p.Value) : (decimal?)null;
@@ -432,6 +439,36 @@ namespace LIMSApi.ServiceWORepo
                     if (!string.IsNullOrWhiteSpace(p.Formula))
                     {
                         param.FormulaExpression = p.Formula;
+                    }
+                }
+
+                // Rows the user removed on the screen (specimen count lowered / row removed).
+                // Only empty rows are deleted; a row with a value, remarks or readings is never deleted here.
+                if (g.RemovedParameterIds != null && g.RemovedParameterIds.Count > 0 && header.ID > 0)
+                {
+                    var sentIds = g.Parameters.Where(x => x.Id > 0).Select(x => x.Id).ToHashSet();
+                    var toRemove = header.Parameters
+                        .Where(x => x.ID > 0 && g.RemovedParameterIds.Contains(x.ID) && !sentIds.Contains(x.ID))
+                        .ToList();
+                    if (toRemove.Count > 0)
+                    {
+                        var removeIds = toRemove.Select(x => x.ID).ToList();
+                        var idsWithReadings = await _db.TestResultReadings
+                            .Where(r => r.TestResultParameterID.HasValue && removeIds.Contains(r.TestResultParameterID.Value))
+                            .Select(r => r.TestResultParameterID!.Value)
+                            .Distinct()
+                            .ToListAsync();
+                        foreach (var row in toRemove)
+                        {
+                            if (row.Value != null || !string.IsNullOrWhiteSpace(row.Remarks) || idsWithReadings.Contains(row.ID))
+                                throw new InvalidOperationException($"'{row.ParameterName}' has a recorded value and cannot be removed. Clear the value first.");
+                        }
+                        foreach (var row in toRemove)
+                        {
+                            await LogAuditInternalAsync(header.ID, "TestResultParameter", row.ID, "Removed", row.ParameterName, null, $"Specimen {(row.SpecimenIndex ?? 0) + 1} row removed on result entry");
+                            header.Parameters.Remove(row);
+                            _db.TestResultParameters.Remove(row);
+                        }
                     }
                 }
 
@@ -1088,7 +1125,7 @@ namespace LIMSApi.ServiceWORepo
                         {
                             header.CertificateNo = inward?.CaseNo;
                             var paramDtos = new List<object>();
-                            foreach (var p in header.Parameters)
+                            foreach (var p in header.Parameters.OrderBy(x => x.ID))
                             {
                                 var pm = await GetOrFetchParamMaster(p.ParameterID);
                                 var isCalc = p.IsCalculated || (pm != null && pm.IsCalculated) || !string.IsNullOrWhiteSpace(p.Formula) || !string.IsNullOrWhiteSpace(pm?.Formula);
@@ -1118,6 +1155,7 @@ namespace LIMSApi.ServiceWORepo
                                     isReportable = p.IsReportable,
                                     reportableOverrideReason = p.ReportableOverrideReason,
                                     formulaVersion = p.FormulaVersion,
+                                    specimenIndex = p.SpecimenIndex,
                                     isWithinLimit = p.IsWithinLimit,
                                     resultStatus = p.ResultStatus,
                                     isStandalone = p.IsStandalone,
@@ -1267,7 +1305,7 @@ namespace LIMSApi.ServiceWORepo
                             var ctStandardName = await GetChemMethodCaptionAsync(ct);
 
                             var chemParamDtos = new List<object>();
-                            foreach (var p in header.Parameters)
+                            foreach (var p in header.Parameters.OrderBy(x => x.ID))
                             {
                                 var pm = await GetOrFetchParamMaster(p.ParameterID);
                                 var isCalc = p.IsCalculated || (pm != null && pm.IsCalculated) || !string.IsNullOrWhiteSpace(p.Formula) || !string.IsNullOrWhiteSpace(pm?.Formula);
@@ -1298,6 +1336,7 @@ namespace LIMSApi.ServiceWORepo
                                     isReportable = p.IsReportable,
                                     reportableOverrideReason = p.ReportableOverrideReason,
                                     formulaVersion = p.FormulaVersion,
+                                    specimenIndex = p.SpecimenIndex,
                                     isWithinLimit = p.IsWithinLimit,
                                     resultStatus = p.ResultStatus,
                                     parameterType = p.ParameterType ?? pm?.ParameterType ?? "",
@@ -3064,7 +3103,8 @@ namespace LIMSApi.ServiceWORepo
                 p.Remarks,
                 p.DecimalPrecision,
                 p.ConversionFactor,
-                p.ConvertedValue
+                p.ConvertedValue,
+                specimenIndex = p.SpecimenIndex
             }).ToList();
 
             return parameters;

@@ -75,6 +75,10 @@ namespace LIMSApi.Dtos
         public byte[]? RowVersion { get; set; }
 
         public List<TestResultParameterDto> Parameters { get; set; } = new();
+
+        // Saved rows the user removed on the screen (e.g. specimen count lowered). Only rows without a value are deleted.
+        public List<long>? RemovedParameterIds { get; set; }
+
         public List<TestResultReadingDto>? Readings { get; set; }
         public List<TestResultLocationDto>? Locations { get; set; }
         public List<TestResultTraversePointDto>? TraversePoints { get; set; }
@@ -134,6 +138,9 @@ namespace LIMSApi.Dtos
         public decimal? ConvertedValue { get; set; }
         public string? SelectedUnit { get; set; }
         public string? TestMethodUsed { get; set; }
+
+        // Specimen this row belongs to (0 = S1). Null = not sent; the saved value is kept.
+        public int? SpecimenIndex { get; set; }
     }
 
     public class TestResultReadingDto

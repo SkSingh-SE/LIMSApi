@@ -19985,6 +19985,9 @@ namespace LIMSApi.Migrations
                     b.Property<long?>("SpecificationLineID")
                         .HasColumnType("bigint");
 
+                    b.Property<int?>("SpecimenIndex")
+                        .HasColumnType("int");
+
                     b.Property<string>("TestMethodUsed")
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
