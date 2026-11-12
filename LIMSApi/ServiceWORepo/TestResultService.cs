@@ -2339,7 +2339,7 @@ namespace LIMSApi.ServiceWORepo
                 foreach (var specLine in applicableSpecLines)
                 {
                     var pm = specLine.Parameter;
-                    if (pm == null) continue;
+                    if (pm == null || result.Any(r => r.ParameterID == pm.ID)) continue;
 
                     var formulaExpr = !string.IsNullOrWhiteSpace(specLine.Equation) ? specLine.Equation.Trim() : pm.Formula;
                     var isCalc = !string.IsNullOrWhiteSpace(specLine.Equation) || pm.IsCalculated;
@@ -3970,6 +3970,10 @@ namespace LIMSApi.ServiceWORepo
             var header = await _db.TestResultHeaders.FindAsync(headerId);
             if (header == null) throw new KeyNotFoundException("Header not found.");
             if (!header.IsActive) throw new InvalidOperationException("Header is inactive.");
+
+            if (header.Status != "Completed")
+                throw new InvalidOperationException(
+                    $"Test result must be in 'Completed' status to submit for verification. Current status: '{header.Status}'.");
 
             // Fix 3B — Guard: workflow must be configured before marking header and starting workflow
             var verificationEntityType = WorkFlowEntityTypeExtensions.GetEntityType(WorkFlowEntityType.Test_Verification);
