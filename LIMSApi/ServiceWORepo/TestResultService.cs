@@ -381,6 +381,7 @@ namespace LIMSApi.ServiceWORepo
                 // this header are always inserted, so a row added by the user is never dropped and never written
                 // over another row. The saved IDs are returned in payload order so the screen can keep them.
                 var savedRows = new List<TestResultParameter>();
+                var textResultIds = await LoadTextResultParameterIdsAsync(g.Parameters.Select(x => x.ParameterID));
                 foreach (var p in g.Parameters)
                 {
                     TestResultParameter? param = p.Id > 0 ? header.Parameters.FirstOrDefault(x => x.ID == p.Id) : null;
@@ -439,7 +440,8 @@ namespace LIMSApi.ServiceWORepo
 
                     // CRITICAL #3: Allow value==0 (valid for chemical trace elements)
                     // Only block null values for completed tests, not zero
-                    bool isTextParam = param.ParameterType != null && (param.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || param.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase));
+                    bool isTextParam = (param.ParameterType != null && (param.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || param.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
+                        || textResultIds.Contains(param.ParameterID);
                     if (header.Status == "Completed" && (isTextParam ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(param.ResultStatus)) : p.Value == null))
                         throw new InvalidOperationException($"Parameter '{p.ParameterName}' must have a value after test completion.");
 
@@ -1744,6 +1746,23 @@ namespace LIMSApi.ServiceWORepo
         }
 
         /// <summary>
+        /// "IS 1608 - (Part 1) : 2022". Nothing is repeated: the organisation when the standard already starts with it,
+        /// the part when the standard already names it, the year when the version is that year.
+        /// </summary>
+        internal static string BuildMethodCaption(string? org, string? standard, string? part, string? version, string? year)
+        {
+            var std = (standard ?? "").Trim();
+            var o = (org ?? "").Trim();
+            var name = o.Length > 0 && !std.StartsWith(o, StringComparison.OrdinalIgnoreCase) ? $"{o} {std}" : std;
+            var p = (part ?? "").Trim();
+            if (p.Length > 0 && name.IndexOf(p, StringComparison.OrdinalIgnoreCase) < 0) name += $" - ({p})";
+            var v = (version ?? "").Trim();
+            var y = (year ?? "").Trim();
+            var tail = y.Length > 0 && v.IndexOf(y, StringComparison.OrdinalIgnoreCase) < 0 ? $"{v} {y}".Trim() : v;
+            return (tail.Length > 0 ? $"{name} : {tail}" : name).Trim();
+        }
+
+        /// <summary>
         /// Resolve a stored method standard reference to (versionId, tmsId, caption).
         /// Plans store a VERSION id in StandardID for general methods and a TMS id for
         /// chemical methods — try version first, then TMS.
@@ -1765,8 +1784,7 @@ namespace LIMSApi.ServiceWORepo
             string caption;
             if (ver != null)
             {
-                var part = string.IsNullOrWhiteSpace(spec.Part) ? "" : $" - ({spec.Part})";
-                caption = $"{orgName} {spec.TestMethodStandard}{part} : {ver.Version} {ver.Year}".Trim();
+                caption = BuildMethodCaption(orgName, spec.TestMethodStandard, spec.Part, ver.Version, ver.Year);
             }
             else
                 caption = spec.DisplayTitle ?? $"{orgName} {spec.TestMethodStandard}".Trim();
@@ -2714,9 +2732,11 @@ namespace LIMSApi.ServiceWORepo
                     throw new InvalidOperationException($"Cannot complete test in '{header.Status}' status. Only 'Started' or 'In-Progress' tests can be completed.");
 
                 // Validate parameter values completeness
+                var textResultIds = await LoadTextResultParameterIdsAsync(header.Parameters.Select(x => x.ParameterID));
                 var missingValues = header.Parameters.Where(p =>
                 {
-                    bool isText = p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase));
+                    bool isText = (p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
+                        || textResultIds.Contains(p.ParameterID);
                     return isText
                         ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(p.ResultStatus))
                         : (p.Value == null);
@@ -3580,6 +3600,21 @@ namespace LIMSApi.ServiceWORepo
                 if (score > bestScore) { best = l; bestScore = score; }
             }
             return best;
+        }
+
+        /// <summary>
+        /// Parameters whose master Input Type is Text: their result is a sentence (e.g. "Location of Fracture"), kept in
+        /// Remarks, so a filled Remarks counts as the recorded value (same rule as Qualitative / Reported parameters).
+        /// </summary>
+        private async Task<HashSet<long>> LoadTextResultParameterIdsAsync(IEnumerable<long> parameterIds)
+        {
+            var ids = parameterIds.Where(i => i > 0).Distinct().ToList();
+            if (ids.Count == 0) return new HashSet<long>();
+            var textIds = await _db.ParameterMasters
+                .Where(p => ids.Contains(p.ID) && p.InputType == "Text")
+                .Select(p => p.ID)
+                .ToListAsync();
+            return textIds.ToHashSet();
         }
 
         public async Task<List<MethodParameterForHeaderDto>> GetMethodParametersForHeader(long headerId, long methodOrVersionId)

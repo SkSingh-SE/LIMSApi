@@ -794,8 +794,27 @@ namespace LIMSApi.ServiceWORepo
             };
         }
 
+        /// <summary>
+        /// A report is issued only on verified results (ISO 17025 Cl 7.8): the sample must be at TESTING_VERIFIED or later.
+        /// The enum is in workflow order, so "later" is a plain comparison.
+        /// </summary>
+        private async Task<bool> IsSampleVerifiedAsync(long sampleId)
+        {
+            var status = await _db.SampleDetails.Where(s => s.ID == sampleId).Select(s => s.SampleStatus).FirstOrDefaultAsync();
+            return Enum.TryParse<SampleStatus>(status, out var st)
+                && st >= SampleStatus.TESTING_VERIFIED
+                && st != SampleStatus.SAMPLE_CANCELLED;
+        }
+
+        private async Task EnsureSampleVerifiedAsync(long sampleId)
+        {
+            if (!await IsSampleVerifiedAsync(sampleId))
+                throw new InvalidOperationException("The report can be generated only after the test results are verified. Submit the completed tests for verification and get them approved first.");
+        }
+
         public async Task<string> GeneratePdfForSampleAsync(long sampleId)
         {
+            await EnsureSampleVerifiedAsync(sampleId);
             // -------------------------------------------------
             // 1️⃣ Get Report Header for Sample
             // -------------------------------------------------
@@ -1826,6 +1845,8 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================
         public async Task<string> GenerateEnhancedPdfAsync(long reportHeaderId)
         {
+            var enhancedSampleId = await _db.ReportHeaders.Where(h => h.ID == reportHeaderId).Select(h => h.SampleID).FirstOrDefaultAsync();
+            await EnsureSampleVerifiedAsync(enhancedSampleId);
             // 1. Build report data
             var reportData = await BuildReportDataAsync(reportHeaderId);
 
@@ -1904,6 +1925,12 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================
         public async Task<byte[]> GenerateReportByFormatAsync(long reportHeaderId, Helpers.Enums.ReportFormatType formatType, string? watermark = null)
         {
+            // A preview before verification is allowed, but it is stamped so it cannot pass as an issued report
+            if (string.IsNullOrWhiteSpace(watermark))
+            {
+                var formatSampleId = await _db.ReportHeaders.Where(h => h.ID == reportHeaderId).Select(h => h.SampleID).FirstOrDefaultAsync();
+                if (!await IsSampleVerifiedAsync(formatSampleId)) watermark = "NOT VERIFIED";
+            }
             var reportData = await BuildReportDataAsync(reportHeaderId);
 
             // Filter test sections based on format type
