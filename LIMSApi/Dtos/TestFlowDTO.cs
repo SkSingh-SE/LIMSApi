@@ -79,6 +79,10 @@ namespace LIMSApi.Dtos
         // Saved rows the user removed on the screen (e.g. specimen count lowered). Only rows without a value are deleted.
         public List<long>? RemovedParameterIds { get; set; }
 
+        // Subset of RemovedParameterIds the user confirmed to remove although the row holds a result (value / remarks).
+        // The old value goes to the audit trail. Rows with readings are still refused.
+        public List<long>? DiscardedParameterIds { get; set; }
+
         public List<TestResultReadingDto>? Readings { get; set; }
         public List<TestResultLocationDto>? Locations { get; set; }
         public List<TestResultTraversePointDto>? TraversePoints { get; set; }

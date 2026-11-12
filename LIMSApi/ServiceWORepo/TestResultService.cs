@@ -455,7 +455,7 @@ namespace LIMSApi.ServiceWORepo
                 }
 
                 // Rows the user removed on the screen (specimen count lowered / row removed).
-                // Only empty rows are deleted; a row with a value, remarks or readings is never deleted here.
+                // Empty rows are deleted; a row with a value or remarks only when the user confirmed it (DiscardedParameterIds, old value audited); a row with readings never.
                 if (g.RemovedParameterIds != null && g.RemovedParameterIds.Count > 0 && header.ID > 0)
                 {
                     var sentIds = g.Parameters.Where(x => x.Id > 0).Select(x => x.Id).ToHashSet();
@@ -472,12 +472,14 @@ namespace LIMSApi.ServiceWORepo
                             .ToListAsync();
                         foreach (var row in toRemove)
                         {
-                            if (row.Value != null || !string.IsNullOrWhiteSpace(row.Remarks) || idsWithReadings.Contains(row.ID))
+                            var discarded = g.DiscardedParameterIds != null && g.DiscardedParameterIds.Contains(row.ID);
+                            if (idsWithReadings.Contains(row.ID) || (!discarded && (row.Value != null || !string.IsNullOrWhiteSpace(row.Remarks))))
                                 throw new InvalidOperationException($"'{row.ParameterName}' has a recorded value and cannot be removed. Clear the value first.");
                         }
                         foreach (var row in toRemove)
                         {
-                            await LogAuditInternalAsync(header.ID, "TestResultParameter", row.ID, "Removed", row.ParameterName, null, $"Specimen {(row.SpecimenIndex ?? 0) + 1} row removed on result entry");
+                            var held = row.Value != null ? $"{row.ParameterName} = {row.Value}" : (!string.IsNullOrWhiteSpace(row.Remarks) ? $"{row.ParameterName}: {row.Remarks}" : row.ParameterName);
+                            await LogAuditInternalAsync(header.ID, "TestResultParameter", row.ID, "Removed", held, null, $"Specimen {(row.SpecimenIndex ?? 0) + 1} row removed on result entry");
                             header.Parameters.Remove(row);
                             _db.TestResultParameters.Remove(row);
                         }
