@@ -194,8 +194,8 @@ namespace LIMSApi.ServiceWORepo
             await using var trx = await _db.Database.BeginTransactionAsync();
             try
             {
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests, saved);
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests, saved);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests, isChemical: false, saved);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests, isChemical: true, saved);
 
                 await _db.SaveChangesAsync();
 
@@ -262,7 +262,7 @@ namespace LIMSApi.ServiceWORepo
                 }
             }
         }
-        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups, List<SavedTestResultGroupDto>? saved = null)
+        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups, bool isChemical, List<SavedTestResultGroupDto>? saved = null)
         {
             if (groups == null) return;
 
@@ -288,12 +288,12 @@ namespace LIMSApi.ServiceWORepo
                 }
                 else
                 {
-                    var rootLabId = await ResolveRootLaboratoryTestIdAsync(g.LaboratoryTestId);
+                    var (rootLabId, testId) = await ResolveSaveGroupTestIdsAsync(g, isChemical);
                     header = new TestResultHeader
                     {
                         SampleID = sampleId,
                         LaboratoryTestID = rootLabId,
-                        TestID = g.LaboratoryTestId,
+                        TestID = testId,
                         TestPlanID = planId,
                         Status = "In-Progress",
                         CreatedBy = loggedInUser.EmployeeID,
@@ -971,17 +971,18 @@ namespace LIMSApi.ServiceWORepo
                     foreach (var method in gt.Methods)
                     {
                         var labTestId = method.LaboratoryTestID;
-                        var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(labTestId);
+                        var rootLabTestId = await ResolveRootFromGeneralMethodAsync(labTestId);
 
-                        // Fetch ALL headers for this method (supports Qty > 1)
+                        // Fetch ALL headers for this method (supports Qty > 1). Older headers may carry the sub-group id
+                        // as LaboratoryTestID; the TestID check keeps another test with the same number out.
                         var headers = await _db.TestResultHeaders
                             .Include(h => h.Parameters)
                             .Include(i => i.Images)
                             .Where(h =>
                                 h.SampleID == sampleId &&
                                 h.TestPlanID == plan.ID &&
-                                ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == labTestId)) ||
-                                 (h.LaboratoryTestID == labTestId)))
+                                (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == labTestId) &&
+                                (h.TestID == null || h.TestID == labTestId))
                             .OrderBy(h => h.SequenceNo)
                             .ToListAsync();
 
@@ -1526,7 +1527,7 @@ namespace LIMSApi.ServiceWORepo
         /// </summary>
         private async Task<TestResultHeader> AutoCreateHeaderForLabTestAsync(long sampleId, long planId, long labTestId)
         {
-            var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(labTestId);
+            var rootLabTestId = await ResolveRootFromGeneralMethodAsync(labTestId);
 
             // Double-check: return existing header if another thread/request already created it
             var existing = await _db.TestResultHeaders
@@ -1534,8 +1535,8 @@ namespace LIMSApi.ServiceWORepo
                 .FirstOrDefaultAsync(h =>
                     h.SampleID == sampleId &&
                     h.TestPlanID == planId &&
-                    ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == labTestId)) ||
-                     (h.LaboratoryTestID == labTestId)));
+                    (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == labTestId) &&
+                    (h.TestID == null || h.TestID == labTestId));
 
             if (existing != null)
                 return existing;
@@ -1559,39 +1560,75 @@ namespace LIMSApi.ServiceWORepo
         }
 
         /// <summary>
-        /// Resolve any test ID (whether LaboratoryTest, SubGroup, or AnalysisType) to its root LaboratoryTest.ID.
-        /// Storing a SubGroup or AnalysisType ID into TestResultHeaders.LaboratoryTestID violates
-        /// the foreign key FK_TestResultHeaders_LaboratoryTests_LaboratoryTestID.
+        /// Root LaboratoryTest.ID for a general (mechanical) plan method.
+        /// GeneralTestMethod.LaboratoryTestID holds a LaboratoryTestSubGroup id: the plan's general-test dropdown
+        /// (LaboratoryTestRepository.GetGeneralTestMethodDropdown) lists sub-groups only. Sub-group and LaboratoryTests ids
+        /// overlap (sub-group 16 "Machined Round Bar" belongs to Tensile 1, while LaboratoryTests 16 is another test), so the
+        /// sub-group table is read first. The id is taken as a LaboratoryTests id only when no sub-group has it
+        /// (dropdown fallback when a lab has no sub-groups yet).
+        /// Storing a sub-group id in TestResultHeaders.LaboratoryTestID breaks pricing and the header FK.
         /// </summary>
-        private async Task<long> ResolveRootLaboratoryTestIdAsync(long id)
+        private async Task<long> ResolveRootFromGeneralMethodAsync(long methodTestId)
+        {
+            if (methodTestId <= 0) return methodTestId;
+
+            var subGroupRoot = await _db.LaboratoryTestSubGroups
+                .Where(sg => sg.ID == methodTestId)
+                .Select(sg => (long?)sg.LaboratoryTestID)
+                .FirstOrDefaultAsync();
+            if (subGroupRoot.HasValue && subGroupRoot.Value > 0)
+                return subGroupRoot.Value;
+
+            return methodTestId;
+        }
+
+        /// <summary>
+        /// Root LaboratoryTest.ID and TestID for a header created during Save (no header id yet).
+        /// General: TestResultGroupDto.TestMethodId is the GeneralTestMethod.ID, so the plan row is read and its
+        /// sub-group id resolved. Without a plan row, LaboratoryTestId is the root id the result-entry payload sent.
+        /// Chemical: LaboratoryTestId is an analysis-type id or a LaboratoryTests id.
+        /// </summary>
+        private async Task<(long rootLabTestId, long? testId)> ResolveSaveGroupTestIdsAsync(TestResultGroupDto g, bool isChemical)
+        {
+            if (isChemical)
+                return (await ResolveChemicalParentLabTestIdAsync(g.LaboratoryTestId), g.LaboratoryTestId);
+
+            if (g.TestMethodId > 0)
+            {
+                var methodTestId = await _db.GeneralTestMethods
+                    .Where(m => m.ID == g.TestMethodId)
+                    .Select(m => (long?)m.LaboratoryTestID)
+                    .FirstOrDefaultAsync();
+                if (methodTestId.HasValue && methodTestId.Value > 0)
+                    return (await ResolveRootFromGeneralMethodAsync(methodTestId.Value), methodTestId.Value);
+            }
+
+            // The result-entry payload sends laboratoryTestId = the root LaboratoryTests id for general tests.
+            return (g.LaboratoryTestId, g.LaboratoryTestId);
+        }
+
+        /// <summary>
+        /// Root LaboratoryTest.ID for a chemical plan id: an analysis-type id (ChemicalTestType.LaboratoryTestAnalysisTypeID,
+        /// ChemicalTestMethod.LaboratoryTestAnalysisTypeID) or a LaboratoryTests id (ChemicalTestType.LaboratoryTestID).
+        /// </summary>
+        private async Task<long> ResolveChemicalParentLabTestIdAsync(long id)
         {
             if (id <= 0) return id;
 
-            // 1. Direct match on LaboratoryTests (Root tests like Charpy ID:8, Hardness Multi-Location ID:11, Tensile ID:1, Hardness ID:7)
-            if (await _db.LaboratoryTests.AnyAsync(t => t.ID == id))
-                return id;
-
-            // 2. Check if it's a SubGroup (e.g. Rockwell HRC ID:19 -> Hardness Test ID:7; Machined Round Bar ID:16 -> Tensile Test ID:1)
-            var subGroup = await _db.LaboratoryTestSubGroups.FirstOrDefaultAsync(sg => sg.ID == id);
-            if (subGroup != null && subGroup.LaboratoryTestID > 0)
-                return subGroup.LaboratoryTestID;
-
-            // 3. Check if it's an AnalysisType (Chemical)
-            var analysisType = await _db.LaboratoryTestAnalysisTypes
-                .Include(a => a.SubGroup)
-                .FirstOrDefaultAsync(a => a.ID == id);
-            if (analysisType?.SubGroup != null && analysisType.SubGroup.LaboratoryTestID > 0)
-                return analysisType.SubGroup.LaboratoryTestID;
-
-            return id;
-        }
-
-        private async Task<long> ResolveChemicalParentLabTestIdAsync(long id)
-        {
             var at = await _db.LaboratoryTestAnalysisTypes
                 .Include(a => a.SubGroup)
                 .FirstOrDefaultAsync(a => a.ID == id);
-            return at?.SubGroup?.LaboratoryTestID ?? await ResolveRootLaboratoryTestIdAsync(id);
+            if (at?.SubGroup != null && at.SubGroup.LaboratoryTestID > 0)
+                return at.SubGroup.LaboratoryTestID;
+
+            if (await _db.LaboratoryTests.AnyAsync(t => t.ID == id))
+                return id;
+
+            var subGroupRoot = await _db.LaboratoryTestSubGroups
+                .Where(sg => sg.ID == id)
+                .Select(sg => (long?)sg.LaboratoryTestID)
+                .FirstOrDefaultAsync();
+            return subGroupRoot.HasValue && subGroupRoot.Value > 0 ? subGroupRoot.Value : id;
         }
 
         /// <summary>
@@ -2033,14 +2070,17 @@ namespace LIMSApi.ServiceWORepo
                     if (method.LaboratoryTestID <= 0) continue;
 
                     var quantity = method.Quantity > 0 ? method.Quantity : 1;
-                    var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(method.LaboratoryTestID);
+                    var rootLabTestId = await ResolveRootFromGeneralMethodAsync(method.LaboratoryTestID);
 
-                    // Count existing headers to avoid duplicates
+                    // Count existing headers to avoid duplicates. The second LaboratoryTestID match keeps older headers
+                    // that stored the sub-group id as LaboratoryTestID; the TestID check stops a different test that
+                    // shares the same number from being counted.
+                    var methodTestId = method.LaboratoryTestID;
                     var existingCount = await _db.TestResultHeaders.CountAsync(h =>
                         h.SampleID == sampleId &&
                         h.TestPlanID == planId &&
-                        ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == method.LaboratoryTestID)) ||
-                         (h.LaboratoryTestID == method.LaboratoryTestID)));
+                        (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == methodTestId) &&
+                        (h.TestID == null || h.TestID == methodTestId));
 
                     var headersToCreate = quantity - existingCount;
                     if (headersToCreate <= 0) continue;
