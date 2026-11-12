@@ -109,6 +109,13 @@ namespace LIMSApi.Dtos
         public decimal? MinValue { get; set; }
         public decimal? MaxValue { get; set; }
 
+        // Limit source of the row: the spec line the screen applied and the limits it took from it.
+        // Only written when SpecFieldsSent is true (a sender that does not know these fields leaves them untouched).
+        public decimal? SpecMinValue { get; set; }
+        public decimal? SpecMaxValue { get; set; }
+        public string? AcceptanceCriteria { get; set; }
+        public bool? SpecFieldsSent { get; set; }
+
         // Evaluation flags
         public bool? IsWithinLimit { get; set; } = false;     // true / false based on min-max
         public bool? Altered { get; set; } = false;   // edited after initial entry

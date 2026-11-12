@@ -391,7 +391,9 @@ namespace LIMSApi.ServiceWORepo
                         param = new TestResultParameter
                         {
                             TestResultHeader = header,
-                            ParameterID = p.ParameterID
+                            ParameterID = p.ParameterID,
+                            // a row added on the screen is an extra parameter, not part of the planned set
+                            IsAdditional = p.IsAdditional ?? false
                         };
                         header.Parameters.Add(param);
                     }
@@ -402,6 +404,14 @@ namespace LIMSApi.ServiceWORepo
                     param.Remarks = p.Remarks;
                     param.MinValue = p.MinValue;
                     param.MaxValue = p.MaxValue;
+                    if (p.SpecFieldsSent == true)
+                    {
+                        // keep what the screen applied: the line, its limits and its wording (NABL traceability)
+                        param.SpecificationLineID = p.SpecificationLineID;
+                        param.SpecMinValue = p.SpecMinValue;
+                        param.SpecMaxValue = p.SpecMaxValue;
+                        param.AcceptanceCriteria = string.IsNullOrWhiteSpace(p.AcceptanceCriteria) ? null : p.AcceptanceCriteria;
+                    }
                     param.IsBillable = p.IsBillable ?? true;
                     param.IsReportable = p.IsReportable ?? true;
                     param.ReportableOverrideReason = p.ReportableOverrideReason;
@@ -1152,6 +1162,7 @@ namespace LIMSApi.ServiceWORepo
                                     formulaDisplay = formulaDisplay,
                                     isCalculated = isCalc,
                                     p.SpecificationLineID,
+                                    p.IsAdditional,
                                     isBillable = p.IsBillable,
                                     isReportable = p.IsReportable,
                                     reportableOverrideReason = p.ReportableOverrideReason,
@@ -2249,122 +2260,86 @@ namespace LIMSApi.ServiceWORepo
                     .ToListAsync();
             }
 
-            // 4. Map parameters: If labTestSubGroupParams exist, use them as source of truth and attach spec requirements
+            // 4. Map parameters. ONE row per parameter: the lines of one parameter only differ by their conditions
+            // (size band, heat treatment, product condition, test condition, product size, orientation). Which of them
+            // applies is decided by the conditions chosen on the result screen, so the new row starts with the grade
+            // default (the line that has no condition). When the parameter only has conditional lines it starts without
+            // a limit and the screen fills it in as soon as the conditions are known.
+            var linesByParam = specLines
+                .Where(sl => sl.ParameterID.HasValue)
+                .GroupBy(sl => sl.ParameterID!.Value)
+                .ToDictionary(g => g.Key, g => g.OrderBy(sl => sl.ID).ToList());
+
+            static bool HasNoCondition(SpecificationLine l) =>
+                !l.DimensionalFactorID.HasValue && !l.HeatTreatmentID.HasValue
+                && !l.ProductConditionID1.HasValue && !l.ProductConditionID2.HasValue
+                && string.IsNullOrWhiteSpace(l.TestCondition)
+                && !l.ProductSizeMasterID.HasValue && !l.SpecimenOrientationID.HasValue;
+
+            void AddParameterRow(ParameterMaster pm, List<SpecificationLine> paramLines, bool reportable)
+            {
+                var applied = paramLines.FirstOrDefault(HasNoCondition);
+                var meta = applied ?? paramLines.FirstOrDefault();
+                var formulaExpr = !string.IsNullOrWhiteSpace(meta?.Equation) ? meta!.Equation!.Trim() : pm.Formula;
+                var isCalc = !string.IsNullOrWhiteSpace(meta?.Equation) || pm.IsCalculated;
+                var unit = pm.ParameterUnit?.Name ?? meta?.ParameterUnit?.Name ?? string.Empty;
+
+                result.Add(new TestResultParameter
+                {
+                    ParameterID = pm.ID,
+                    ParameterName = pm.Name,
+                    Unit = unit,
+                    Formula = formulaExpr,
+                    FormulaExpression = formulaExpr,
+                    IsCalculated = isCalc,
+                    Value = null,
+                    IsAdditional = false,
+                    MinValue = applied?.MinValue,
+                    MaxValue = applied?.MaxValue,
+                    SpecMinValue = applied?.MinValue,
+                    SpecMaxValue = applied?.MaxValue,
+                    AcceptanceCriteria = applied?.Notes,
+                    SpecificationLineID = applied?.ID,
+                    ParameterType = pm.ParameterType ?? "Quantitative",
+                    DecimalPrecision = pm.DecimalPrecision,
+                    IsReportable = reportable
+                });
+            }
+
+            bool OwnedByThisTest(SpecificationLine sl) =>
+                sl.LaboratoryTestID.HasValue
+                && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value));
+
             if (labTestSubGroupParams.Any())
             {
+                // The parameters configured on the test are the source of truth; spec lines only supply their limits
                 foreach (var sgp in labTestSubGroupParams)
                 {
                     var pm = sgp.Parameter;
                     if (pm == null || result.Any(r => r.ParameterID == pm.ID)) continue;
-
-                    var specLine = specLines.FirstOrDefault(sl => sl.ParameterID == sgp.ParameterID);
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine?.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine?.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name
-                        ?? specLine?.ParameterUnit?.Name
-                        ?? string.Empty;
-
-                    result.Add(new TestResultParameter
-                    {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine?.MinValue,
-                        MaxValue = specLine?.MaxValue,
-                        SpecMinValue = specLine?.MinValue,
-                        SpecMaxValue = specLine?.MaxValue,
-                        AcceptanceCriteria = specLine?.Notes,
-                        SpecificationLineID = specLine?.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = sgp.IsReportable
-                    });
+                    AddParameterRow(pm, linesByParam.TryGetValue(pm.ID, out var own) ? own : new List<SpecificationLine>(), sgp.IsReportable);
                 }
 
-                // Also attach any specification lines explicitly mapped to this laboratory test that weren't in subGroup params
-                var explicitTestSpecLines = specLines
-                    .Where(sl => sl.LaboratoryTestID.HasValue
-                        && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value))
-                        && !result.Any(r => r.ParameterID == sl.ParameterID))
-                    .ToList();
-
-                foreach (var specLine in explicitTestSpecLines)
+                // Parameters the grade explicitly maps to this test but the test master does not list
+                foreach (var group in specLines.Where(OwnedByThisTest).Where(sl => sl.Parameter != null).GroupBy(sl => sl.ParameterID!.Value))
                 {
-                    var pm = specLine.Parameter;
-                    if (pm == null) continue;
-
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name ?? specLine.ParameterUnit?.Name ?? string.Empty;
-
-                    result.Add(new TestResultParameter
-                    {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine.MinValue,
-                        MaxValue = specLine.MaxValue,
-                        SpecMinValue = specLine.MinValue,
-                        SpecMaxValue = specLine.MaxValue,
-                        AcceptanceCriteria = specLine.Notes,
-                        SpecificationLineID = specLine.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = true
-                    });
+                    if (result.Any(r => r.ParameterID == group.Key)) continue;
+                    AddParameterRow(group.First().Parameter!, group.OrderBy(sl => sl.ID).ToList(), true);
                 }
             }
             else
             {
-                // If no subGroup parameters configured in master, use specification lines that specifically match this test or unassigned
-                var applicableSpecLines = specLines
-                    .Where(sl => sl.LaboratoryTestID.HasValue && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value)))
-                    .ToList();
-
+                // No parameters configured in the test master: use the grade lines of this test, else the unassigned ones
+                var applicableSpecLines = specLines.Where(OwnedByThisTest).ToList();
                 if (!applicableSpecLines.Any())
                 {
                     applicableSpecLines = specLines.Where(sl => !sl.LaboratoryTestID.HasValue).ToList();
                 }
 
-                foreach (var specLine in applicableSpecLines)
+                foreach (var group in applicableSpecLines.Where(sl => sl.Parameter != null).GroupBy(sl => sl.ParameterID!.Value))
                 {
-                    var pm = specLine.Parameter;
-                    if (pm == null || result.Any(r => r.ParameterID == pm.ID)) continue;
-
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name ?? specLine.ParameterUnit?.Name ?? string.Empty;
-
-                    result.Add(new TestResultParameter
-                    {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine.MinValue,
-                        MaxValue = specLine.MaxValue,
-                        SpecMinValue = specLine.MinValue,
-                        SpecMaxValue = specLine.MaxValue,
-                        AcceptanceCriteria = specLine.Notes,
-                        SpecificationLineID = specLine.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = true
-                    });
+                    if (result.Any(r => r.ParameterID == group.Key)) continue;
+                    AddParameterRow(group.First().Parameter!, group.OrderBy(sl => sl.ID).ToList(), true);
                 }
             }
 
@@ -3537,6 +3512,31 @@ namespace LIMSApi.ServiceWORepo
         /// header. A line that leaves a condition empty is a wildcard. The line with the most matching
         /// conditions wins; with nothing selected the first line is kept (same as before).
         /// </summary>
+        /// <summary>
+        /// True when every value of the segment lies inside the band. An empty bound is open; the symbols
+        /// &gt; and &lt; exclude the boundary, anything else (≥, ≤, empty) includes it. Mirrors segmentWithinBand in
+        /// LIMS/src/app/utility/helper/spec-condition.helper.ts.
+        /// </summary>
+        internal static bool SegmentWithinBand(
+            string? segLowerSymbol, decimal? segLower, string? segUpperSymbol, decimal? segUpper,
+            string? bandLowerSymbol, decimal? bandLower, string? bandUpperSymbol, decimal? bandUpper)
+        {
+            static bool StrictLower(string? s) => (s ?? "").Trim() == ">";
+            static bool StrictUpper(string? s) => (s ?? "").Trim() == "<";
+
+            if (bandLower.HasValue)
+            {
+                if (!segLower.HasValue || segLower.Value < bandLower.Value) return false;
+                if (segLower.Value == bandLower.Value && StrictLower(bandLowerSymbol) && !StrictLower(segLowerSymbol)) return false;
+            }
+            if (bandUpper.HasValue)
+            {
+                if (!segUpper.HasValue || segUpper.Value > bandUpper.Value) return false;
+                if (segUpper.Value == bandUpper.Value && StrictUpper(bandUpperSymbol) && !StrictUpper(segUpperSymbol)) return false;
+            }
+            return true;
+        }
+
         private static SpecificationLine? PickMostSpecificSpecLine(IEnumerable<SpecificationLine> candidates, TestResultHeader header)
         {
             SpecificationLine? best = null;
@@ -3553,12 +3553,14 @@ namespace LIMSApi.ServiceWORepo
                     if (equal) score++; else ok = false;
                 }
 
+                // The header holds the chosen segment of the factor (e.g. "≥ 20 ≤ 25"); a line matches when that
+                // segment lies inside the line's own band (e.g. "≥ 20 ≤ 40"). An older save holding a whole band
+                // is a segment too, so equal bands still match.
                 Check(l.DimensionalFactorID.HasValue, header.SpecDimensionalFactorID.HasValue,
                     l.DimensionalFactorID == header.SpecDimensionalFactorID
-                    && (l.LowerLimitValue ?? "") == (header.SpecDimLowerSymbol ?? "")
-                    && l.LowerLimitDecimalValue == header.SpecDimLowerValue
-                    && (l.UpperLimitValue ?? "") == (header.SpecDimUpperSymbol ?? "")
-                    && l.UpperLimitDecimalValue == header.SpecDimUpperValue);
+                    && SegmentWithinBand(
+                        header.SpecDimLowerSymbol, header.SpecDimLowerValue, header.SpecDimUpperSymbol, header.SpecDimUpperValue,
+                        l.LowerLimitValue, l.LowerLimitDecimalValue, l.UpperLimitValue, l.UpperLimitDecimalValue));
                 Check(l.HeatTreatmentID.HasValue, header.SpecHeatTreatmentID.HasValue, l.HeatTreatmentID == header.SpecHeatTreatmentID);
                 Check(l.ProductConditionID1.HasValue || l.ProductConditionID2.HasValue,
                     header.SpecProductConditionID1.HasValue || header.SpecProductConditionID2.HasValue,

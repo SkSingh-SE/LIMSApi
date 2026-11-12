@@ -213,7 +213,8 @@ namespace LIMSApi.Controllers
             [FromQuery] long gradeId,
             [FromQuery] long? gradeId2 = null,
             [FromQuery] long? laboratoryTestId = null,
-            [FromQuery] long? testMethodId = null)
+            [FromQuery] long? testMethodId = null,
+            [FromQuery] string? testKind = null)
         {
             var gradeIds = new List<long> { gradeId };
             if (gradeId2.HasValue && gradeId2 > 0) gradeIds.Add(gradeId2.Value);
@@ -221,6 +222,13 @@ namespace LIMSApi.Controllers
             var query = _context.SpecificationLines
                 .AsNoTracking()
                 .Where(l => l.SpecificationGradeID.HasValue && gradeIds.Contains(l.SpecificationGradeID.Value));
+
+            // A chemical test only uses chemical lines, every other test only the mechanical / general ones.
+            // Without this a tensile test was offered the chemical "Product analysis allowance" condition.
+            if (string.Equals(testKind, "chemical", StringComparison.OrdinalIgnoreCase))
+                query = query.Where(l => l.Type != null && l.Type.ToLower() == "chemical");
+            else if (string.Equals(testKind, "general", StringComparison.OrdinalIgnoreCase))
+                query = query.Where(l => l.Type == null || l.Type.ToLower() != "chemical");
 
             if (laboratoryTestId.HasValue && laboratoryTestId > 0)
                 query = query.Where(l => l.LaboratoryTestID == null || l.LaboratoryTestID == laboratoryTestId);
