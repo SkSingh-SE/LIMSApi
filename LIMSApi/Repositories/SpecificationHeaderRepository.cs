@@ -60,6 +60,44 @@ namespace LIMSApi.Repositories
                  .FirstOrDefaultAsync(x => x.ID == id && x.IsActive);
         }
 
+        /// <summary>Header + header parameters + grades, without specification lines (lazy loading).</summary>
+        public async Task<SpecificationHeader?> GetSpecificationHeaderSummaryById(long id)
+        {
+            return await _context.SpecificationHeaders
+                 .AsNoTracking()
+                 .AsSplitQuery()
+                 .Include(x => x.Grades)
+                     .ThenInclude(g => g.MetalClassification)
+                 .Include(x => x.HeaderParameters)
+                     .ThenInclude(hp => hp.Parameter)
+                 .Include(x => x.HeaderParameters)
+                     .ThenInclude(hp => hp.ParameterUnit)
+                 .FirstOrDefaultAsync(x => x.ID == id && x.IsActive);
+        }
+
+        /// <summary>Saved line count per grade of a specification header.</summary>
+        public async Task<Dictionary<long, int>> GetLineCountsByGrade(long headerId)
+        {
+            return await _context.SpecificationGrades
+                .AsNoTracking()
+                .Where(g => g.SpecificationHeaderID == headerId)
+                .Select(g => new { g.ID, Count = g.SpecificationLines.Count() })
+                .ToDictionaryAsync(x => x.ID, x => x.Count);
+        }
+
+        /// <summary>Specification lines of one grade, with the same includes as GetSpecificationHeaderById.</summary>
+        public async Task<List<SpecificationLine>> GetGradeSpecificationLines(long gradeId)
+        {
+            return await _context.SpecificationLines
+                .AsNoTracking()
+                .AsSplitQuery()
+                .Include(l => l.Parameter)
+                .Include(l => l.TestMethodMappings)
+                .Where(l => l.SpecificationGradeID == gradeId)
+                .OrderBy(l => l.ID)
+                .ToListAsync();
+        }
+
         public async Task UpdateSpecificationHeader(SpecificationHeader model)
         {
             _context.SpecificationHeaders.Update(model);

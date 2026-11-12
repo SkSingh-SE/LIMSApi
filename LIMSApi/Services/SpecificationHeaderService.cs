@@ -169,6 +169,11 @@ namespace LIMSApi.Services
                 existingGrade.MetalClassificationID = grade.MetalClassificationID;
                 existingGrade.IdentifierValuesJson = grade.IdentifierValuesJson;
 
+                // Lazy loading: the client never loaded this grade's lines, so the payload has none.
+                // Keep the saved lines exactly as they are (never treat "not loaded" as "deleted").
+                if (!grade.LinesLoaded)
+                    continue;
+
                 // Remove missing lines (only check lines with real IDs from payload, ignore new lines with ID=0)
                 var incomingLineIds = grade.SpecificationLines.Where(y => y.ID > 0).Select(y => y.ID).ToHashSet();
                 var linesToRemove = existingGrade.SpecificationLines
@@ -355,6 +360,30 @@ namespace LIMSApi.Services
                 throw new InvalidOperationException("SpecificationHeader not found!");
 
             return classification;
+        }
+
+        /// <summary>
+        /// Header, header parameters and grades WITHOUT specification lines. Each grade carries
+        /// LinesLoaded = false and its saved LineCount; the client loads lines per grade on demand.
+        /// </summary>
+        public async Task<SpecificationHeader> GetSpecificationHeaderSummary(long id)
+        {
+            var header = await _specificationRepo.GetSpecificationHeaderSummaryById(id);
+            if (header == null)
+                throw new InvalidOperationException("SpecificationHeader not found!");
+
+            var counts = await _specificationRepo.GetLineCountsByGrade(id);
+            foreach (var grade in header.Grades)
+            {
+                grade.LinesLoaded = false;
+                grade.LineCount = counts.TryGetValue(grade.ID, out var c) ? c : 0;
+            }
+            return header;
+        }
+
+        public async Task<List<SpecificationLine>> GetGradeSpecificationLines(long gradeId)
+        {
+            return await _specificationRepo.GetGradeSpecificationLines(gradeId);
         }
 
         public async Task<PagedResponse<object>> FetchSpecificationHeaderList(PageFilter filter)

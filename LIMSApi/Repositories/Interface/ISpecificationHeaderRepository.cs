@@ -9,6 +9,9 @@ namespace LIMSApi.Repositories.Interface
         Task UpdateSpecificationHeader(SpecificationHeader model);
         Task DeleteSpecificationHeader(long id);
         Task<SpecificationHeader> GetSpecificationHeaderById(long id);
+        Task<SpecificationHeader?> GetSpecificationHeaderSummaryById(long id);
+        Task<Dictionary<long, int>> GetLineCountsByGrade(long headerId);
+        Task<List<SpecificationLine>> GetGradeSpecificationLines(long gradeId);
         Task<PagedResponse<object>> GetAllSpecificationHeaders(PageFilter filter);
         Task<PagedResponse<object>> GetAllCustomSpecificationHeaders(PageFilter filter);
 

@@ -47,6 +47,24 @@ namespace LIMSApi.Controllers
         }
 
 
+        /// <summary>Header + grades without specification lines (lazy loading on the edit/view screen).</summary>
+        [RequirePermission(Permissions.MaterialSpecification.Read)]
+        [HttpGet("details-summary/{id}")]
+        public async Task<ActionResult<SpecificationHeader>> GetSpecificationHeaderSummary(long id)
+        {
+            var entity = await _service.GetSpecificationHeaderSummary(id);
+            return Ok(entity);
+        }
+
+        /// <summary>Specification lines of one grade (loaded when the user opens that grade).</summary>
+        [RequirePermission(Permissions.MaterialSpecification.Read)]
+        [HttpGet("grade-lines/{gradeId}")]
+        public async Task<ActionResult<List<SpecificationLine>>> GetGradeSpecificationLines(long gradeId)
+        {
+            var lines = await _service.GetGradeSpecificationLines(gradeId);
+            return Ok(lines);
+        }
+
         [RequirePermission(Permissions.MaterialSpecification.Update)]
         [HttpPut("update")]
         public async Task<IActionResult> PutSpecificationHeader(SpecificationHeader model)
