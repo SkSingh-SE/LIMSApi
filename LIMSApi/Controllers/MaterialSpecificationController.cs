@@ -118,6 +118,24 @@ namespace LIMSApi.Controllers
             return data == null ? NoContent() : Ok(data);
         }
 
+        // E1.8: Laboratory Test choices for a spec line (root LaboratoryTests ids only; chemical vs general departments)
+        [RequirePermission(Permissions.MaterialSpecification.Read)]
+        [HttpGet("line-laboratory-test-dropdown")]
+        public async Task<IActionResult> GetLineLaboratoryTestDropdown(string? searchTerm, int pageNo, int pageSize, bool chemical = false)
+        {
+            var data = await _service.GetLineLaboratoryTestDropdown(searchTerm, pageNo, pageSize, chemical);
+            return Ok(data);
+        }
+
+        // E1.8: Test Method choices for a spec line (TestMethodSpecifications ids, not version ids)
+        [RequirePermission(Permissions.MaterialSpecification.Read)]
+        [HttpGet("line-test-method-dropdown")]
+        public async Task<IActionResult> GetLineTestMethodDropdown(string? searchTerm, int pageNo, int pageSize)
+        {
+            var data = await _service.GetLineTestMethodDropdown(searchTerm, pageNo, pageSize);
+            return Ok(data);
+        }
+
         [HttpGet("default-standard/{gradeId}")]
         public async Task<IActionResult> GetDefaultStandardForSpecification(long gradeId)
         {

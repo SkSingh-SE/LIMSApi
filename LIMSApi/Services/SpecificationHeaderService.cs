@@ -75,6 +75,76 @@ namespace LIMSApi.Services
             }
         }
 
+        /// <summary>
+        /// E1.8: SpecificationLines.LaboratoryTestID must be a LaboratoryTests id and
+        /// SpecificationLineTestMethods.TestMethodSpecificationID must be a TestMethodSpecifications id.
+        /// The form now sends those ids directly (line-laboratory-test-dropdown / line-test-method-dropdown).
+        /// An id that is NOT a valid root id but IS a subgroup / analysis-type id (lab test) or a version id
+        /// (method) cannot be anything else, so it is converted to its parent. Any other unknown id is rejected.
+        /// Ids that exist in both tables (e.g. subgroup 16 and test 16) are kept as sent; they cannot be told apart here.
+        /// </summary>
+        private async Task NormalizeLineReferencesAsync(SpecificationHeader model)
+        {
+            var lines = model.Grades.SelectMany(g => g.SpecificationLines).ToList();
+            var mappings = lines.SelectMany(l => l.TestMethodMappings ?? new List<SpecificationLineTestMethod>()).ToList();
+
+            var labIds = lines.Where(l => l.LaboratoryTestID > 0).Select(l => l.LaboratoryTestID!.Value)
+                .Concat(mappings.Where(m => m.LaboratoryTestID > 0).Select(m => m.LaboratoryTestID!.Value))
+                .Distinct().ToList();
+            var methodIds = mappings.Where(m => m.TestMethodSpecificationID > 0).Select(m => m.TestMethodSpecificationID!.Value)
+                .Distinct().ToList();
+
+            var labMap = new Dictionary<long, long>();
+            if (labIds.Count > 0)
+            {
+                var roots = await _context.LaboratoryTests.AsNoTracking().Where(t => labIds.Contains(t.ID)).Select(t => t.ID).ToListAsync();
+                foreach (var id in roots) labMap[id] = id;
+                var missing = labIds.Except(roots).ToList();
+                if (missing.Count > 0)
+                {
+                    var fromSubGroups = await _context.LaboratoryTestSubGroups.AsNoTracking()
+                        .Where(sg => missing.Contains(sg.ID)).Select(sg => new { sg.ID, sg.LaboratoryTestID }).ToListAsync();
+                    foreach (var sg in fromSubGroups) labMap[sg.ID] = sg.LaboratoryTestID;
+                    missing = missing.Except(fromSubGroups.Select(x => x.ID)).ToList();
+                }
+                if (missing.Count > 0)
+                {
+                    var fromAnalysisTypes = await _context.LaboratoryTestAnalysisTypes.AsNoTracking()
+                        .Where(at => missing.Contains(at.ID) && at.SubGroup != null)
+                        .Select(at => new { at.ID, RootID = at.SubGroup!.LaboratoryTestID }).ToListAsync();
+                    foreach (var at in fromAnalysisTypes) labMap[at.ID] = at.RootID;
+                    missing = missing.Except(fromAnalysisTypes.Select(x => x.ID)).ToList();
+                }
+                if (missing.Count > 0)
+                    throw new ArgumentException($"Laboratory Test not found (id {string.Join(", ", missing)}). Please select the Laboratory Test again.");
+            }
+
+            var methodMap = new Dictionary<long, long>();
+            if (methodIds.Count > 0)
+            {
+                var methods = await _context.TestMethodSpecifications.AsNoTracking().Where(s => methodIds.Contains(s.ID)).Select(s => s.ID).ToListAsync();
+                foreach (var id in methods) methodMap[id] = id;
+                var missing = methodIds.Except(methods).ToList();
+                if (missing.Count > 0)
+                {
+                    var fromVersions = await _context.TestMethodSpecificationVersions.AsNoTracking()
+                        .Where(v => missing.Contains(v.ID)).Select(v => new { v.ID, v.TestMethodSpecificationID }).ToListAsync();
+                    foreach (var v in fromVersions) methodMap[v.ID] = v.TestMethodSpecificationID;
+                    missing = missing.Except(fromVersions.Select(x => x.ID)).ToList();
+                }
+                if (missing.Count > 0)
+                    throw new ArgumentException($"Test Method Specification not found (id {string.Join(", ", missing)}). Please select the Test Method again.");
+            }
+
+            foreach (var l in lines)
+                if (l.LaboratoryTestID > 0) l.LaboratoryTestID = labMap[l.LaboratoryTestID.Value];
+            foreach (var m in mappings)
+            {
+                if (m.LaboratoryTestID > 0) m.LaboratoryTestID = labMap[m.LaboratoryTestID.Value];
+                if (m.TestMethodSpecificationID > 0) m.TestMethodSpecificationID = methodMap[m.TestMethodSpecificationID.Value];
+            }
+        }
+
         private static decimal? Round(decimal? value, int precision)
         {
             if (!value.HasValue) return null;
@@ -87,6 +157,7 @@ namespace LIMSApi.Services
                 throw new ArgumentException("SpecificationHeader name should not be empty!");
 
             ValidateSpecificationLines(model);
+            await NormalizeLineReferencesAsync(model);
             await RoundLinesToParameterPrecisionAsync(model);
 
             bool exists = await _specificationRepo.ExistsByNameAndVersion(model.AliasName, model.Version);
@@ -104,6 +175,7 @@ namespace LIMSApi.Services
                 throw new ArgumentException("SpecificationHeader ID should not be empty!");
 
             ValidateSpecificationLines(model);
+            await NormalizeLineReferencesAsync(model);
             await RoundLinesToParameterPrecisionAsync(model);
 
             bool exists = await _specificationRepo.ExistsByNameAndVersion(model.AliasName, model.Version, model.ID);
@@ -390,6 +462,14 @@ namespace LIMSApi.Services
         public async Task<List<ChemicalElementDto>> GetChemicalElementsBySpecificationsAsync(long gradeId1, long gradeId2 = 0)
         {
             return await _specificationRepo.GetChemicalElementsBySpecificationsAsync(gradeId1,gradeId2);
+        }
+        public async Task<List<DropdwonSelector>> GetLineLaboratoryTestDropdown(string? searchTerm, int pageNo, int pageSize, bool chemical)
+        {
+            return await _specificationRepo.GetLineLaboratoryTestDropdown(searchTerm, pageNo, pageSize, chemical);
+        }
+        public async Task<List<DropdwonSelector>> GetLineTestMethodDropdown(string? searchTerm, int pageNo, int pageSize)
+        {
+            return await _specificationRepo.GetLineTestMethodDropdown(searchTerm, pageNo, pageSize);
         }
     }
 }

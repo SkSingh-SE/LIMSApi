@@ -584,5 +584,137 @@ namespace LIMSApi.Repositories
             return unique;
         }
 
+        /// <summary>
+        /// E1.8: Laboratory Test choices for a specification line. Returns ROOT LaboratoryTests only
+        /// (Id = LaboratoryTests.ID), because SpecificationLines.LaboratoryTestID is an FK to LaboratoryTests
+        /// and every reader (condition-options, plan explorer, product master) compares it with a root test id.
+        /// A numeric search term is an exact id rebind and matches LaboratoryTests.ID only (never a subgroup id).
+        /// </summary>
+        public async Task<List<DropdwonSelector>> GetLineLaboratoryTestDropdown(string? searchTerm, int pageNo, int pageSize, bool chemical)
+        {
+            if (pageNo < 0) pageNo = 0;
+            if (pageSize <= 0) pageSize = 20;
+
+            var baseQuery = from a in _context.LaboratoryTests.AsNoTracking()
+                            join d in _context.DepartmentMasters on a.LabDepartmentID equals d.ID into dGroup
+                            from d in dGroup.DefaultIfEmpty()
+                            where a.IsActive && a.CompanyCode == loggedInUser.CompanyCode
+                            select new { a.ID, a.Name, IsChemical = d != null && d.IsChemical, DepartmentName = d != null ? d.Name : "" };
+
+            if (FilterHelper.IsExactIdSearch(searchTerm, out long exactId))
+            {
+                var exact = await baseQuery.Where(x => x.ID == exactId).ToListAsync();
+                return exact.Select(x => ToLabTestItem(x.ID, x.Name, x.IsChemical, x.DepartmentName)).ToList();
+            }
+
+            var query = baseQuery.Where(x => x.IsChemical == chemical);
+            if (!string.IsNullOrWhiteSpace(searchTerm))
+            {
+                var search = searchTerm.Trim();
+                query = query.Where(x => x.Name.Contains(search));
+            }
+
+            var rows = await query
+                .OrderBy(x => x.Name)
+                .Skip(pageNo * pageSize)
+                .Take(pageSize)
+                .ToListAsync();
+
+            return rows.Select(x => ToLabTestItem(x.ID, x.Name, x.IsChemical, x.DepartmentName)).ToList();
+        }
+
+        private static DropdwonSelector ToLabTestItem(long id, string name, bool isChemical, string departmentName) => new DropdwonSelector
+        {
+            Id = id,
+            Name = name,
+            Level = 0,
+            Selectable = true,
+            NodeType = "TestGroup",
+            AdditionalValues = new Dictionary<string, object>
+            {
+                { "masterTestId", id },
+                { "masterTestName", name },
+                { "isChemical", isChemical },
+                { "departmentName", departmentName }
+            }
+        };
+
+        /// <summary>
+        /// E1.8: Test Method choices for a specification line. Returns TestMethodSpecifications (the method),
+        /// not TestMethodSpecificationVersions, because SpecificationLineTestMethods.TestMethodSpecificationID is an
+        /// FK to TestMethodSpecifications. A numeric search term is an exact id rebind on TestMethodSpecifications.ID only.
+        /// </summary>
+        public async Task<List<DropdwonSelector>> GetLineTestMethodDropdown(string? searchTerm, int pageNo, int pageSize)
+        {
+            if (pageNo < 0) pageNo = 0;
+            if (pageSize <= 0) pageSize = 20;
+
+            var baseQuery = from tms in _context.TestMethodSpecifications.AsNoTracking()
+                            join so in _context.StandardOrganizationMasters on tms.StandardOrganizationID equals so.ID into soGroup
+                            from so in soGroup.DefaultIfEmpty()
+                            where tms.IsActive && tms.CompanyCode == loggedInUser.CompanyCode
+                            select new
+                            {
+                                tms.ID,
+                                tms.Name,
+                                tms.TestMethodStandard,
+                                tms.Part,
+                                tms.DisplayTitle,
+                                tms.IsDisabled,
+                                StandardOrgName = so != null ? so.Name : ""
+                            };
+
+            if (FilterHelper.IsExactIdSearch(searchTerm, out long exactId))
+            {
+                var exact = await baseQuery.Where(x => x.ID == exactId).ToListAsync();
+                return exact.Select(x => ToMethodItem(x.ID, x.Name, x.TestMethodStandard, x.Part, x.DisplayTitle, x.StandardOrgName)).ToList();
+            }
+
+            var query = baseQuery.Where(x => !x.IsDisabled);
+            if (!string.IsNullOrWhiteSpace(searchTerm))
+            {
+                var search = searchTerm.Trim();
+                query = query.Where(x => x.Name.Contains(search)
+                                      || (x.TestMethodStandard != null && x.TestMethodStandard.Contains(search))
+                                      || (x.DisplayTitle != null && x.DisplayTitle.Contains(search))
+                                      || x.StandardOrgName.Contains(search));
+            }
+
+            var rows = await query
+                .OrderBy(x => x.StandardOrgName)
+                .ThenBy(x => x.TestMethodStandard)
+                .ThenBy(x => x.Name)
+                .Skip(pageNo * pageSize)
+                .Take(pageSize)
+                .ToListAsync();
+
+            return rows.Select(x => ToMethodItem(x.ID, x.Name, x.TestMethodStandard, x.Part, x.DisplayTitle, x.StandardOrgName)).ToList();
+        }
+
+        private static DropdwonSelector ToMethodItem(long id, string name, string? standard, string? part, string? displayTitle, string standardOrgName)
+        {
+            var title = !string.IsNullOrWhiteSpace(displayTitle)
+                ? displayTitle!
+                : (!string.IsNullOrWhiteSpace(standard)
+                    ? (!string.IsNullOrWhiteSpace(part) ? $"{standard} ({part})" : standard!)
+                    : name);
+            return new DropdwonSelector
+            {
+                Id = id,
+                Name = title,
+                Level = 0,
+                Selectable = true,
+                NodeType = "TestMethodStandard",
+                AdditionalValues = new Dictionary<string, object>
+                {
+                    { "testMethodSpecificationId", id },
+                    { "testMethodSpecificationName", name },
+                    { "displayTitle", title },
+                    { "fullDisplayName", title },
+                    { "standardOrgName", standardOrgName }
+                }
+            };
+        }
+
     }
 }
