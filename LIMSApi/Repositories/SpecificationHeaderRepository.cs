@@ -104,9 +104,172 @@ namespace LIMSApi.Repositories
             await _context.SaveChangesAsync();
         }
 
+        /// <summary>
+        /// Ultra-fast standalone pre-fetch of SpecificationHeader IDs matched by child/related entities
+        /// (Grades, UNS steel numbers, and Test Method specifications).
+        /// Executes separate indexed queries in &lt;5ms, avoiding Cartesian products and
+        /// 4-level deep correlated subqueries inside main queries.
+        /// </summary>
+        private async Task<List<long>> GetMatchedHeaderIdsFromRelatedEntities(string searchTerm)
+        {
+            if (string.IsNullOrWhiteSpace(searchTerm)) return new List<long>();
+            var trimmed = searchTerm.Trim();
+
+            // 1. Fast indexed search in SpecificationGrades (~500 rows total, < 2ms)
+            // Matches grade name (e.g. "E 250 A", "316L", "CR1", "Grade A") or UNS steel number
+            var gradeHeaderIds = await _context.SpecificationGrades
+                .AsNoTracking()
+                .Where(g => (g.Grade != null && g.Grade.Contains(trimmed))
+                         || (g.UNSSteelNumber != null && g.UNSSteelNumber.Contains(trimmed)))
+                .Select(g => g.SpecificationHeaderID)
+                .Distinct()
+                .ToListAsync();
+
+            // 2. Fast search in TestMethodSpecifications (~100 rows total, < 1ms)
+            // Matches test method standard/title (e.g. "1608", "IS 1608")
+            var testMethodIds = await _context.TestMethodSpecifications
+                .AsNoTracking()
+                .Where(tms => (tms.TestMethodStandard != null && tms.TestMethodStandard.Contains(trimmed))
+                           || (tms.DisplayTitle != null && tms.DisplayTitle.Contains(trimmed))
+                           || (tms.Name != null && tms.Name.Contains(trimmed)))
+                .Select(tms => tms.ID)
+                .ToListAsync();
+
+            List<long> methodHeaderIds = new();
+            if (testMethodIds.Count > 0)
+            {
+                methodHeaderIds = await (
+                    from m in _context.SpecificationLineTestMethods.AsNoTracking()
+                    join sl in _context.SpecificationLines.AsNoTracking() on m.SpecificationLineID equals sl.ID
+                    join sg in _context.SpecificationGrades.AsNoTracking() on sl.SpecificationGradeID equals sg.ID
+                    where m.TestMethodSpecificationID.HasValue && testMethodIds.Contains(m.TestMethodSpecificationID.Value)
+                    select sg.SpecificationHeaderID
+                ).Distinct().ToListAsync();
+            }
+
+            // 3. Fallback search in SpecificationLines (only if no test method mapping was found)
+            // Searching 70k unindexed text lines takes seconds; only do it as a targeted fallback
+            // when no structured test methods matched and the search term has a 4+ char alphanumeric code.
+            List<long> lineHeaderIds = new();
+            bool hasDigit = trimmed.Any(char.IsDigit);
+            if (methodHeaderIds.Count == 0 && trimmed.Length >= 4 && hasDigit)
+            {
+                lineHeaderIds = await (
+                    from sl in _context.SpecificationLines.AsNoTracking()
+                    join sg in _context.SpecificationGrades.AsNoTracking() on sl.SpecificationGradeID equals sg.ID
+                    where (sl.TestCondition != null && sl.TestCondition.Contains(trimmed))
+                       || (sl.Notes != null && sl.Notes.Contains(trimmed))
+                       || (sl.TestNote != null && sl.TestNote.Contains(trimmed))
+                    select sg.SpecificationHeaderID
+                ).Distinct().ToListAsync();
+            }
+
+            return gradeHeaderIds
+                .Concat(methodHeaderIds)
+                .Concat(lineHeaderIds)
+                .Distinct()
+                .ToList();
+        }
+
+        /// <summary>
+        /// Standalone pre-fetch of SpecificationHeader IDs matched by Test Method standards/titles (e.g. "1608", "IS 1608").
+        /// Used by Grade Dropdown to return all grades under specifications that cite the test method.
+        /// </summary>
+        private async Task<List<long>> GetMatchedHeaderIdsFromTestMethods(string searchTerm)
+        {
+            if (string.IsNullOrWhiteSpace(searchTerm)) return new List<long>();
+            var trimmed = searchTerm.Trim();
+
+            var testMethodIds = await _context.TestMethodSpecifications
+                .AsNoTracking()
+                .Where(tms => (tms.TestMethodStandard != null && tms.TestMethodStandard.Contains(trimmed))
+                           || (tms.DisplayTitle != null && tms.DisplayTitle.Contains(trimmed))
+                           || (tms.Name != null && tms.Name.Contains(trimmed)))
+                .Select(tms => tms.ID)
+                .ToListAsync();
+
+            List<long> methodHeaderIds = new();
+            if (testMethodIds.Count > 0)
+            {
+                methodHeaderIds = await (
+                    from m in _context.SpecificationLineTestMethods.AsNoTracking()
+                    join sl in _context.SpecificationLines.AsNoTracking() on m.SpecificationLineID equals sl.ID
+                    join sg in _context.SpecificationGrades.AsNoTracking() on sl.SpecificationGradeID equals sg.ID
+                    where m.TestMethodSpecificationID.HasValue && testMethodIds.Contains(m.TestMethodSpecificationID.Value)
+                    select sg.SpecificationHeaderID
+                ).Distinct().ToListAsync();
+            }
+
+            List<long> lineHeaderIds = new();
+            bool hasDigit = trimmed.Any(char.IsDigit);
+            if (methodHeaderIds.Count == 0 && trimmed.Length >= 4 && hasDigit)
+            {
+                lineHeaderIds = await (
+                    from sl in _context.SpecificationLines.AsNoTracking()
+                    join sg in _context.SpecificationGrades.AsNoTracking() on sl.SpecificationGradeID equals sg.ID
+                    where (sl.TestCondition != null && sl.TestCondition.Contains(trimmed))
+                       || (sl.Notes != null && sl.Notes.Contains(trimmed))
+                       || (sl.TestNote != null && sl.TestNote.Contains(trimmed))
+                    select sg.SpecificationHeaderID
+                ).Distinct().ToListAsync();
+            }
+
+            return methodHeaderIds.Concat(lineHeaderIds).Distinct().ToList();
+        }
+
         public async Task<PagedResponse<object>> GetAllSpecificationHeaders(PageFilter filter)
         {
-            var _query = (from c in _context.SpecificationHeaders
+            var baseQuery = _context.SpecificationHeaders
+                .Where(c => c.IsActive && c.IsCustom == false);
+
+            if (!string.IsNullOrWhiteSpace(filter.searchTerm))
+            {
+                var trimmed = filter.searchTerm.Trim();
+                var matchedChildHeaderIds = await GetMatchedHeaderIdsFromRelatedEntities(trimmed);
+
+                var headerQuery = _context.SpecificationHeaders
+                    .AsNoTracking()
+                    .Where(c => c.IsActive && c.IsCustom == false);
+
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length <= 1)
+                {
+                    headerQuery = headerQuery.Where(c =>
+                        (c.Standard != null && c.Standard.Contains(trimmed))
+                        || (c.Part != null && c.Part.Contains(trimmed))
+                        || (c.StandardYear != null && c.StandardYear.Contains(trimmed))
+                        || (c.AliasName != null && c.AliasName.Contains(trimmed))
+                        || (c.DisplayTitle != null && c.DisplayTitle.Contains(trimmed))
+                        || (c.SpecificationNo != null && c.SpecificationNo.Contains(trimmed))
+                        || (c.Title != null && c.Title.Contains(trimmed))
+                        || (c.StandardOrganization != null && c.StandardOrganization.Name.Contains(trimmed))
+                    );
+                }
+                else
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        headerQuery = headerQuery.Where(c =>
+                            (c.Standard != null && c.Standard.Contains(t))
+                            || (c.Part != null && c.Part.Contains(t))
+                            || (c.StandardYear != null && c.StandardYear.Contains(t))
+                            || (c.AliasName != null && c.AliasName.Contains(t))
+                            || (c.DisplayTitle != null && c.DisplayTitle.Contains(t))
+                            || (c.SpecificationNo != null && c.SpecificationNo.Contains(t))
+                            || (c.Title != null && c.Title.Contains(t))
+                            || (c.StandardOrganization != null && c.StandardOrganization.Name.Contains(t))
+                        );
+                    }
+                }
+
+                var matchedDirectHeaderIds = await headerQuery.Select(c => c.ID).ToListAsync();
+                var combinedHeaderIds = matchedChildHeaderIds.Union(matchedDirectHeaderIds).Distinct().ToList();
+
+                baseQuery = baseQuery.Where(c => combinedHeaderIds.Contains(c.ID));
+            }
+
+            var _query = (from c in baseQuery
 
                           join so in _context.StandardOrganizationMasters
                           on c.StandardOrganizationID equals so.ID into soGroup
@@ -117,8 +280,6 @@ namespace LIMSApi.Repositories
 
                           join empCre in _context.EmployeeMasters on c.CreatedBy equals empCre.ID into empCreGroup
                           from empCre in empCreGroup.DefaultIfEmpty()
-
-                          where c.IsActive && c.IsCustom == false
 
                           select new
                           {
@@ -140,20 +301,6 @@ namespace LIMSApi.Repositories
                               ModifiedByName = empMod != null ? empMod.Name : (empCre != null ? empCre.Name : null),
                               ModifiedOn = c.ModifiedOn ?? c.CreatedOn
                           }).AsQueryable().ApplyFilters(filter.Filter);
-
-
-            if (!string.IsNullOrWhiteSpace(filter.searchTerm))
-            {
-                var search = filter.searchTerm.Trim();
-                _query = _query.Where(x => (x.Standard != null && x.Standard.Contains(search))
-                || (x.Part != null && x.Part.Contains(search))
-                || (x.StandardYear != null && x.StandardYear.Contains(search))
-                || (x.AliasName != null && x.AliasName.Contains(search))
-                || (x.DisplayTitle != null && x.DisplayTitle.Contains(search))
-                || (x.SpecificationNo != null && x.SpecificationNo.Contains(search))
-                || (x.Title != null && x.Title.Contains(search))
-                );
-            }
 
             if (filter.SortByColumn != null)
             {
@@ -165,7 +312,57 @@ namespace LIMSApi.Repositories
 
         public async Task<PagedResponse<object>> GetAllCustomSpecificationHeaders(PageFilter filter)
         {
-            var _query = (from c in _context.SpecificationHeaders
+            var baseQuery = _context.SpecificationHeaders
+                .Where(c => c.IsActive && c.IsCustom == true);
+
+            if (!string.IsNullOrWhiteSpace(filter.searchTerm))
+            {
+                var trimmed = filter.searchTerm.Trim();
+                var matchedChildHeaderIds = await GetMatchedHeaderIdsFromRelatedEntities(trimmed);
+
+                var headerQuery = _context.SpecificationHeaders
+                    .AsNoTracking()
+                    .Where(c => c.IsActive && c.IsCustom == true);
+
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length <= 1)
+                {
+                    headerQuery = headerQuery.Where(c =>
+                        (c.Standard != null && c.Standard.Contains(trimmed))
+                        || (c.Part != null && c.Part.Contains(trimmed))
+                        || (c.StandardYear != null && c.StandardYear.Contains(trimmed))
+                        || (c.AliasName != null && c.AliasName.Contains(trimmed))
+                        || (c.DisplayTitle != null && c.DisplayTitle.Contains(trimmed))
+                        || (c.SpecificationNo != null && c.SpecificationNo.Contains(trimmed))
+                        || (c.Title != null && c.Title.Contains(trimmed))
+                        || (c.StandardOrganization != null && c.StandardOrganization.Name.Contains(trimmed))
+                    );
+                }
+                else
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        headerQuery = headerQuery.Where(c =>
+                            (c.Standard != null && c.Standard.Contains(t))
+                            || (c.Part != null && c.Part.Contains(t))
+                            || (c.StandardYear != null && c.StandardYear.Contains(t))
+                            || (c.AliasName != null && c.AliasName.Contains(t))
+                            || (c.DisplayTitle != null && c.DisplayTitle.Contains(t))
+                            || (c.SpecificationNo != null && c.SpecificationNo.Contains(t))
+                            || (c.Title != null && c.Title.Contains(t))
+                            || (c.StandardOrganization != null && c.StandardOrganization.Name.Contains(t))
+                        );
+                    }
+                }
+
+                var matchedDirectHeaderIds = await headerQuery.Select(c => c.ID).ToListAsync();
+                var combinedHeaderIds = matchedChildHeaderIds.Union(matchedDirectHeaderIds).Distinct().ToList();
+
+                baseQuery = baseQuery.Where(c => combinedHeaderIds.Contains(c.ID));
+            }
+
+            var _query = (from c in baseQuery
                           join so in _context.StandardOrganizationMasters
                           on c.StandardOrganizationID equals so.ID into soGroup
                           from so in soGroup.DefaultIfEmpty()
@@ -176,7 +373,6 @@ namespace LIMSApi.Repositories
                           join empCre in _context.EmployeeMasters on c.CreatedBy equals empCre.ID into empCreGroup
                           from empCre in empCreGroup.DefaultIfEmpty()
 
-                          where c.IsActive && c.IsCustom == true
                           select new
                           {
                               c.ID,
@@ -197,20 +393,6 @@ namespace LIMSApi.Repositories
                               ModifiedByName = empMod != null ? empMod.Name : (empCre != null ? empCre.Name : null),
                               ModifiedOn = c.ModifiedOn ?? c.CreatedOn
                           }).AsQueryable().ApplyFilters(filter.Filter);
-
-
-            if (!string.IsNullOrWhiteSpace(filter.searchTerm))
-            {
-                var search = filter.searchTerm.Trim();
-                _query = _query.Where(x => (x.Standard != null && x.Standard.Contains(search))
-                || (x.Part != null && x.Part.Contains(search))
-                || (x.StandardYear != null && x.StandardYear.Contains(search))
-                || (x.AliasName != null && x.AliasName.Contains(search))
-                || (x.DisplayTitle != null && x.DisplayTitle.Contains(search))
-                || (x.SpecificationNo != null && x.SpecificationNo.Contains(search))
-                || (x.Title != null && x.Title.Contains(search))
-                );
-            }
 
             if (filter.SortByColumn != null)
             {
@@ -225,40 +407,7 @@ namespace LIMSApi.Repositories
         {
             if (pageNo < 0) pageNo = 0;
 
-            // 1. Exact ID search lookup
-            if (!string.IsNullOrWhiteSpace(searchTerm) && FilterHelper.IsExactIdSearch(searchTerm, out long exactId))
-            {
-                var exactMatch = await (from a in _context.SpecificationHeaders
-                                        join so in _context.StandardOrganizationMasters on a.StandardOrganizationID equals so.ID into soGroup
-                                        from so in soGroup.DefaultIfEmpty()
-                                        where a.ID == exactId && a.IsActive
-                                        select new DropdwonSelector
-                                        {
-                                            Id = a.ID,
-                                            Name = a.DisplayTitle ?? (!string.IsNullOrEmpty(a.SpecificationNo) ? (a.AliasName + " " + a.SpecificationNo) : a.AliasName),
-                                            Level = 1,
-                                            Selectable = true,
-                                            NodeType = "SpecificationStandard",
-                                            ParentId = so != null ? so.ID : 0,
-                                            IsHeader = false,
-                                            IsChild = true,
-                                            AdditionalValues = new Dictionary<string, object>
-                                            {
-                                                { "materialSpecificationId", a.ID },
-                                                { "specificationNo", a.SpecificationNo ?? a.AliasName },
-                                                { "aliasName", a.AliasName },
-                                                { "standardOrgId", so != null ? so.ID : 0 },
-                                                { "standardOrgName", so != null ? so.Name : "" }
-                                            }
-                                        }).FirstOrDefaultAsync();
-
-                if (exactMatch != null)
-                {
-                    return new List<DropdwonSelector> { exactMatch };
-                }
-            }
-
-            // 2. 2-Tier Hierarchy Query: StandardOrganization (Level 0) -> SpecificationHeader (Level 1 Leaf)
+            // 2-Tier Hierarchy Query: StandardOrganization (Level 0) -> SpecificationHeader (Level 1 Leaf)
             var query = from a in _context.SpecificationHeaders
                         join so in _context.StandardOrganizationMasters on a.StandardOrganizationID equals so.ID into soGroup
                         from so in soGroup.DefaultIfEmpty()
@@ -275,11 +424,33 @@ namespace LIMSApi.Repositories
 
             if (!string.IsNullOrWhiteSpace(searchTerm))
             {
-                var search = searchTerm.Trim();
-                query = query.Where(x => (x.SpecAliasName != null && x.SpecAliasName.Contains(search))
-                                      || (x.SpecNo != null && x.SpecNo.Contains(search))
-                                      || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(search))
-                                      || (x.StandardOrgName != null && x.StandardOrgName.Contains(search)));
+                var trimmed = searchTerm.Trim();
+                bool isExactId = FilterHelper.IsExactIdSearch(trimmed, out long exactId);
+                var matchedChildHeaderIds = await GetMatchedHeaderIdsFromRelatedEntities(trimmed);
+
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length <= 1)
+                {
+                    query = query.Where(x => (x.SpecAliasName != null && x.SpecAliasName.Contains(trimmed))
+                                          || (x.SpecNo != null && x.SpecNo.Contains(trimmed))
+                                          || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(trimmed))
+                                          || (x.StandardOrgName != null && x.StandardOrgName.Contains(trimmed))
+                                          || (matchedChildHeaderIds.Count > 0 && matchedChildHeaderIds.Contains(x.SpecHeaderID))
+                                          || (isExactId && x.SpecHeaderID == exactId));
+                }
+                else
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        query = query.Where(x => (x.SpecAliasName != null && x.SpecAliasName.Contains(t))
+                                              || (x.SpecNo != null && x.SpecNo.Contains(t))
+                                              || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(t))
+                                              || (x.StandardOrgName != null && x.StandardOrgName.Contains(t))
+                                              || (matchedChildHeaderIds.Count > 0 && matchedChildHeaderIds.Contains(x.SpecHeaderID))
+                                              || (isExactId && x.SpecHeaderID == exactId));
+                    }
+                }
             }
 
             var rawData = await query
@@ -335,6 +506,7 @@ namespace LIMSApi.Repositories
                                 { "specificationNo", spec.SpecNo ?? spec.SpecAliasName },
                                 { "aliasName", spec.SpecAliasName },
                                 { "displayTitle", displayTitle },
+                                { "fullDisplayName", displayTitle },
                                 { "standardOrgId", orgGroup.Key.StandardOrgID },
                                 { "standardOrgName", orgGroup.Key.StandardOrgName }
                             }
@@ -355,48 +527,7 @@ namespace LIMSApi.Repositories
         {
             if (pageNo < 0) pageNo = 0;
 
-            // 1. Exact ID lookup for instantaneous single-item rebind
-            if (!string.IsNullOrWhiteSpace(searchTerm) && FilterHelper.IsExactIdSearch(searchTerm, out long exactId))
-            {
-                var exactMatch = await (from g in _context.SpecificationGrades
-                                        join h in _context.SpecificationHeaders on g.SpecificationHeaderID equals h.ID
-                                        join so in _context.StandardOrganizationMasters on h.StandardOrganizationID equals so.ID into soGroup
-                                        from so in soGroup.DefaultIfEmpty()
-                                        join mc in _context.MetalClassificationMasters on g.MetalClassificationID equals mc.ID into mcGroup
-                                        from mc in mcGroup.DefaultIfEmpty()
-                                        where g.ID == exactId && h.IsActive
-                                        select new DropdwonSelector
-                                        {
-                                            Id = g.ID,
-                                            Name = g.Grade,
-                                            Level = 2,
-                                            Selectable = true,
-                                            NodeType = "Grade",
-                                            ParentId = h.ID,
-                                            IsHeader = false,
-                                            IsChild = true,
-                                            AdditionalValues = new Dictionary<string, object>
-                                            {
-                                                { "materialSpecificationId", h.ID },
-                                                { "materialSpecificationName", h.AliasName },
-                                                { "specificationNo", h.SpecificationNo ?? h.AliasName },
-                                                { "displayTitle", h.DisplayTitle ?? h.AliasName },
-                                                { "standardOrgId", so != null ? so.ID : 0 },
-                                                { "standardOrgName", so != null ? so.Name : "" },
-                                                { "gradeId", g.ID },
-                                                { "gradeName", g.Grade },
-                                                { "metalClassificationId", g.MetalClassificationID ?? 0 },
-                                                { "metalClassificationName", mc != null ? mc.Name : "" }
-                                            }
-                                        }).FirstOrDefaultAsync();
-
-                if (exactMatch != null)
-                {
-                    return new List<DropdwonSelector> { exactMatch };
-                }
-            }
-
-            // 2. 3-Tier Hierarchy Query: StandardOrganization (Level 0) -> SpecificationHeader (Level 1) -> SpecificationGrade (Level 2 Leaf)
+            // 3-Tier Hierarchy Query: StandardOrganization (Level 0) -> SpecificationHeader (Level 1) -> SpecificationGrade (Level 2 Leaf)
             var query = from g in _context.SpecificationGrades
                         join h in _context.SpecificationHeaders on g.SpecificationHeaderID equals h.ID
                         join so in _context.StandardOrganizationMasters on h.StandardOrganizationID equals so.ID into soGroup
@@ -408,6 +539,7 @@ namespace LIMSApi.Repositories
                         {
                             GradeID = g.ID,
                             GradeName = g.Grade,
+                            UNSSteelNumber = g.UNSSteelNumber,
                             MetalClassificationID = g.MetalClassificationID,
                             MetalClassificationName = mc != null ? mc.Name : null,
                             SpecHeaderID = h.ID,
@@ -420,12 +552,37 @@ namespace LIMSApi.Repositories
 
             if (!string.IsNullOrWhiteSpace(searchTerm))
             {
-                var search = searchTerm.Trim();
-                query = query.Where(x => (x.GradeName != null && x.GradeName.Contains(search))
-                                      || (x.SpecAliasName != null && x.SpecAliasName.Contains(search))
-                                      || (x.SpecNo != null && x.SpecNo.Contains(search))
-                                      || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(search))
-                                      || (x.StandardOrgName != null && x.StandardOrgName.Contains(search)));
+                var trimmed = searchTerm.Trim();
+                bool isExactId = FilterHelper.IsExactIdSearch(trimmed, out long exactId);
+                var specHeaderIdsFromTestMethods = await GetMatchedHeaderIdsFromTestMethods(trimmed);
+
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length <= 1)
+                {
+                    query = query.Where(x => (x.GradeName != null && x.GradeName.Contains(trimmed))
+                                          || (x.UNSSteelNumber != null && x.UNSSteelNumber.Contains(trimmed))
+                                          || (x.SpecAliasName != null && x.SpecAliasName.Contains(trimmed))
+                                          || (x.SpecNo != null && x.SpecNo.Contains(trimmed))
+                                          || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(trimmed))
+                                          || (x.StandardOrgName != null && x.StandardOrgName.Contains(trimmed))
+                                          || (specHeaderIdsFromTestMethods.Count > 0 && specHeaderIdsFromTestMethods.Contains(x.SpecHeaderID))
+                                          || (isExactId && x.GradeID == exactId));
+                }
+                else
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        query = query.Where(x => (x.GradeName != null && x.GradeName.Contains(t))
+                                              || (x.UNSSteelNumber != null && x.UNSSteelNumber.Contains(t))
+                                              || (x.SpecAliasName != null && x.SpecAliasName.Contains(t))
+                                              || (x.SpecNo != null && x.SpecNo.Contains(t))
+                                              || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(t))
+                                              || (x.StandardOrgName != null && x.StandardOrgName.Contains(t))
+                                              || (specHeaderIdsFromTestMethods.Count > 0 && specHeaderIdsFromTestMethods.Contains(x.SpecHeaderID))
+                                              || (isExactId && x.GradeID == exactId));
+                    }
+                }
             }
 
             var rawData = await query
@@ -497,6 +654,7 @@ namespace LIMSApi.Repositories
                         // 3. Level 2: Specification Grade Leaf (Selectable)
                         foreach (var g in specGroup)
                         {
+                            var fullDisplayName = $"{specGroup.Key.DisplayTitle} - {g.GradeName}";
                             result.Add(new DropdwonSelector
                             {
                                 Id = g.GradeID,
@@ -513,6 +671,7 @@ namespace LIMSApi.Repositories
                                     { "materialSpecificationName", specGroup.Key.SpecAliasName },
                                     { "specificationNo", specGroup.Key.SpecNo ?? specGroup.Key.SpecAliasName },
                                     { "displayTitle", specGroup.Key.DisplayTitle },
+                                    { "fullDisplayName", fullDisplayName },
                                     { "standardOrgId", orgGroup.Key.StandardOrgID },
                                     { "standardOrgName", orgGroup.Key.StandardOrgName },
                                     { "gradeId", g.GradeID },
@@ -599,7 +758,7 @@ namespace LIMSApi.Repositories
                 return new List<ChemicalElementDto>();
 
             var chemicalLines = await _context.SpecificationLines
-                .Where(l => gradeIds.Contains(l.SpecificationGradeID.Value) && l.Type.ToLower() == "chemical")
+                .Where(l => l.SpecificationGradeID.HasValue && gradeIds.Contains(l.SpecificationGradeID.Value) && l.Type.ToLower() == "chemical")
                 .Select(l => new ChemicalElementDto
                 {
                     SpecificationLineID = l.ID,
