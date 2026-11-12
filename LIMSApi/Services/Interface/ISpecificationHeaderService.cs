@@ -19,7 +19,5 @@ namespace LIMSApi.Services.Interface
         Task<List<DropdwonSelector>> GetDefaultStandardForSpecification(long gradeId);
         Task<List<DropdwonSelector>> GetTestMethodsForSpecifications(long gradeId1, long gradeId2 = 0);
         Task<List<ChemicalElementDto>> GetChemicalElementsBySpecificationsAsync(long gradeId1 = 0, long gradeId2 = 0);
-        Task<List<DropdwonSelector>> GetLineLaboratoryTestDropdown(string? searchTerm, int pageNo, int pageSize, bool chemical);
-        Task<List<DropdwonSelector>> GetLineTestMethodDropdown(string? searchTerm, int pageNo, int pageSize);
     }
 }
