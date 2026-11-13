@@ -1479,6 +1479,7 @@ namespace LIMSApi.ServiceWORepo
                     caseNo = inward?.CaseNo,
                     customerID = inward?.CustomerID,
                     customerName = inward?.Customer?.Name,
+                    customerAddress = inward?.Customer?.Address,
                     poNo = inward?.PurchaseOrder?.PONumber,
                     receivedOn = inward?.CollectionTime,
                     statementOfConformity = inward?.StatementOfConformity,
