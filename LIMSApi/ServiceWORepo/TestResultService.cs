@@ -5113,25 +5113,37 @@ namespace LIMSApi.ServiceWORepo
             _db.TestResultAuditLogs.Add(log);
         }
 
+        /// <summary>
+        /// A reading is identified by parameter + specimen + location + sequence number. The client may send the id of
+        /// a reading it loaded, but a reading it sends without an id (every save of the result screen) is matched to the
+        /// stored one by that key, so a save does not duplicate rows and every changed value is audited.
+        /// Stored readings that were not sent again are deactivated (soft delete), so emptied lists really clear.
+        /// </summary>
         private async Task SyncReadingsAsync(long headerId, List<TestResultReadingDto> dtos)
         {
             var existing = await _db.TestResultReadings
                 .Where(r => r.TestResultHeaderID == headerId && r.IsActive)
                 .ToListAsync();
 
-            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
-            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
-            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
-            {
-                stale.IsActive = false;
-                stale.ModifiedBy = loggedInUser.EmployeeID;
-                stale.ModifiedOn = DateTime.UtcNow;
-            }
-
             var headerParams = await _db.TestResultParameters
                 .Where(p => p.TestResultHeaderID == headerId)
                 .ToListAsync();
             var validParamSet = new HashSet<long>(headerParams.Select(p => p.ID));
+
+            static string KeyOf(string? parameterCode, string? specimenCode, string? locationCode, int sequenceNo) =>
+                string.Join("|",
+                    (parameterCode ?? "").Trim().ToLowerInvariant(),
+                    string.IsNullOrWhiteSpace(specimenCode) ? "s1" : specimenCode.Trim().ToLowerInvariant(),
+                    (locationCode ?? "").Trim().ToLowerInvariant(),
+                    sequenceNo);
+
+            var byKey = new Dictionary<string, TestResultReading>();
+            foreach (var r in existing)
+            {
+                // the first stored row of a key is the one a save updates (older duplicates are deactivated below)
+                byKey.TryAdd(KeyOf(r.ParameterCode, r.SpecimenCode, r.LocationCode, r.SequenceNo), r);
+            }
+            var matchedIds = new HashSet<long>();
 
             foreach (var dto in dtos)
             {
@@ -5150,23 +5162,36 @@ namespace LIMSApi.ServiceWORepo
                     }
                 }
 
+                var specimenCode = string.IsNullOrWhiteSpace(dto.SpecimenCode) ? "S1" : dto.SpecimenCode;
+                TestResultReading? match = null;
                 if (dto.Id > 0)
                 {
-                    var match = existing.FirstOrDefault(r => r.ID == dto.Id);
-                    if (match != null)
+                    match = existing.FirstOrDefault(r => r.ID == dto.Id && !matchedIds.Contains(r.ID));
+                }
+                if (match == null && byKey.TryGetValue(KeyOf(dto.ParameterCode, specimenCode, dto.LocationCode, dto.SequenceNo), out var byNaturalKey)
+                    && !matchedIds.Contains(byNaturalKey.ID))
+                {
+                    match = byNaturalKey;
+                }
+
+                if (match != null)
+                {
+                    matchedIds.Add(match.ID);
+                    if (match.Value != dto.Value)
                     {
-                        if (match.Value != dto.Value)
-                        {
-                            await LogAuditInternalAsync(headerId, "TestResultReading", match.ID, "Value", match.Value?.ToString(), dto.Value?.ToString(), dto.VoidReason);
-                        }
-                        if (validParamId.HasValue) match.TestResultParameterID = validParamId;
-                        match.Value = dto.Value;
-                        match.Unit = dto.Unit;
-                        match.IsVoided = dto.IsVoided ?? false;
-                        match.VoidReason = dto.VoidReason;
-                        match.ModifiedBy = loggedInUser.EmployeeID;
-                        match.ModifiedOn = DateTime.UtcNow;
+                        await LogAuditInternalAsync(headerId, "TestResultReading", match.ID, "Value", match.Value?.ToString(), dto.Value?.ToString(), dto.VoidReason);
                     }
+                    if (validParamId.HasValue) match.TestResultParameterID = validParamId;
+                    match.ParameterCode = dto.ParameterCode;
+                    match.SpecimenCode = specimenCode;
+                    match.LocationCode = dto.LocationCode;
+                    match.SequenceNo = dto.SequenceNo;
+                    match.Value = dto.Value;
+                    match.Unit = dto.Unit;
+                    match.IsVoided = dto.IsVoided ?? false;
+                    match.VoidReason = dto.VoidReason;
+                    match.ModifiedBy = loggedInUser.EmployeeID;
+                    match.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
@@ -5175,7 +5200,7 @@ namespace LIMSApi.ServiceWORepo
                         TestResultHeaderID = headerId,
                         TestResultParameterID = validParamId,
                         ParameterCode = dto.ParameterCode,
-                        SpecimenCode = string.IsNullOrWhiteSpace(dto.SpecimenCode) ? "S1" : dto.SpecimenCode,
+                        SpecimenCode = specimenCode,
                         LocationCode = dto.LocationCode,
                         SequenceNo = dto.SequenceNo,
                         Value = dto.Value,
@@ -5189,6 +5214,13 @@ namespace LIMSApi.ServiceWORepo
                     };
                     _db.TestResultReadings.Add(newReading);
                 }
+            }
+
+            foreach (var stale in existing.Where(x => !matchedIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
             }
         }
 
