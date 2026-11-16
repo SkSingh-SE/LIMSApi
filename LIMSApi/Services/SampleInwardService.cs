@@ -558,10 +558,12 @@ namespace LIMSApi.Services
                         existingSample.ProductConditionID = s.ProductConditionID;
                         existingSample.ProductMasterID = s.ProductMasterID;
                         existingSample.ProductSizeMasterID = s.ProductSizeMasterID ?? s.ProductSizeID;
-                        existingSample.SpecificationGradeID = s.SpecificationGradeID;
+                        // The inward form does not carry the grades (they are set in the plan / on the result screen):
+                        // an empty value keeps the stored grade instead of wiping it on every inward edit.
+                        existingSample.SpecificationGradeID = s.SpecificationGradeID ?? existingSample.SpecificationGradeID;
                         existingSample.IsUnknownSample = s.IsUnknownSample;
-                        existingSample.AssignedGradeID = s.AssignedGradeID;
-                        existingSample.AssignedGradeNote = s.AssignedGradeNote;
+                        existingSample.AssignedGradeID = s.AssignedGradeID ?? existingSample.AssignedGradeID;
+                        existingSample.AssignedGradeNote = s.AssignedGradeNote ?? existingSample.AssignedGradeNote;
                         existingSample.ProductFormID = s.ProductFormID;
                         existingSample.SpecimenOrientationID = s.SpecimenOrientationID;
                         existingSample.TpiAgencyID = s.TpiAgencyID;
@@ -875,8 +877,9 @@ namespace LIMSApi.Services
                     sample.ProductSizeMasterID = sampleDto.ProductSizeMasterID ?? sampleDto.ProductSizeID;
                     sample.SpecificationGradeID = sampleDto.SpecificationGradeID;
                     sample.IsUnknownSample = sampleDto.IsUnknownSample;
-                    sample.AssignedGradeID = sampleDto.AssignedGradeID;
-                    sample.AssignedGradeNote = sampleDto.AssignedGradeNote;
+                    // The plan form does not send the assigned grade (assign-grade / result screen set it): keep the stored one
+                    sample.AssignedGradeID = sampleDto.AssignedGradeID ?? sample.AssignedGradeID;
+                    sample.AssignedGradeNote = sampleDto.AssignedGradeNote ?? sample.AssignedGradeNote;
                     sample.ProductFormID = sampleDto.ProductFormID;
                     sample.SpecimenOrientationID = sampleDto.SpecimenOrientationID;
                     sample.Specimen = sampleDto.Specimen ?? sample.Specimen;
