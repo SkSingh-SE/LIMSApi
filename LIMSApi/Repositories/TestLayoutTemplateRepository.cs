@@ -118,7 +118,8 @@ namespace LIMSApi.Repositories
                                      (m.TestMethodName.Trim().ToLower() == cleanMethodName ||
                                       m.TestMethodName.ToLower().Contains(cleanMethodName) ||
                                       cleanMethodName.Contains(m.TestMethodName.ToLower())))))
-                        .OrderByDescending(m => m.IsDefault)
+                        .OrderByDescending(m => (analysisTypeId.HasValue && analysisTypeId.Value > 0 && m.LaboratoryTestAnalysisTypeID == analysisTypeId.Value) || (subGroupId.HasValue && subGroupId.Value > 0 && m.LaboratoryTestSubGroupID == subGroupId.Value))
+                        .ThenByDescending(m => m.IsDefault)
                         .ThenByDescending(m => m.ID)
                         .Select(m => m.TestLayoutTemplateID)
                         .FirstOrDefaultAsync();
@@ -128,7 +129,16 @@ namespace LIMSApi.Repositories
                         var mappedMatch = await _context.TestLayoutTemplates
                             .AsNoTracking()
                             .FirstOrDefaultAsync(x => x.ID == mappedTemplateIdByMethod && x.IsActive && x.CompanyCode == loggedInUser.CompanyCode && (x.Status == LayoutStatus.Published || (includeDrafts && x.Status == LayoutStatus.Draft)));
-                        if (mappedMatch != null) return mappedMatch;
+                        // A method-only mapping must not hide a layout made for this method AND this exact leaf
+                        bool leafMatches = mappedMatch != null &&
+                            ((analysisTypeId.HasValue && analysisTypeId.Value > 0) ? mappedMatch.LaboratoryTestAnalysisTypeID == analysisTypeId.Value
+                            : (subGroupId.HasValue && subGroupId.Value > 0) ? mappedMatch.LaboratoryTestSubGroupID == subGroupId.Value
+                            : true);
+                        bool betterLeafLayoutExists = !leafMatches && await query.AnyAsync(x =>
+                            ((testMethodId.HasValue && x.TestMethodSpecificationID == testMethodId.Value)) &&
+                            ((analysisTypeId.HasValue && analysisTypeId.Value > 0 && x.LaboratoryTestAnalysisTypeID == analysisTypeId.Value) ||
+                             (!(analysisTypeId.HasValue && analysisTypeId.Value > 0) && subGroupId.HasValue && subGroupId.Value > 0 && x.LaboratoryTestSubGroupID == subGroupId.Value)));
+                        if (mappedMatch != null && !betterLeafLayoutExists) return mappedMatch;
                     }
 
                     // Heuristic standard match for Tensile Test (LaboratoryTestID == 1)
@@ -150,12 +160,30 @@ namespace LIMSApi.Repositories
                         }
                     }
 
-                    var methodExactMatch = await query
+                    var methodCandidates = query
                         .Where(x => (testMethodId.HasValue && x.TestMethodSpecificationID == testMethodId.Value) ||
                                     (!string.IsNullOrEmpty(cleanMethodName) && x.TestMethodName != null &&
                                      (x.TestMethodName.Trim().ToLower() == cleanMethodName ||
                                       x.TestMethodName.ToLower().Contains(cleanMethodName) ||
-                                      cleanMethodName.Contains(x.TestMethodName.ToLower()))))
+                                      cleanMethodName.Contains(x.TestMethodName.ToLower()))));
+
+                    // Most specific first: a layout for this method AND this exact leaf (analysis type / sub-group)
+                    // beats a default layout of the same method that was saved for another sub-group.
+                    var leafScoped = (analysisTypeId.HasValue && analysisTypeId.Value > 0)
+                        ? methodCandidates.Where(x => x.LaboratoryTestAnalysisTypeID == analysisTypeId.Value)
+                        : (subGroupId.HasValue && subGroupId.Value > 0)
+                            ? methodCandidates.Where(x => x.LaboratoryTestSubGroupID == subGroupId.Value)
+                            : null;
+                    if (leafScoped != null)
+                    {
+                        var leafMethodMatch = await leafScoped
+                            .OrderByDescending(x => x.IsDefault)
+                            .ThenByDescending(x => x.ID)
+                            .FirstOrDefaultAsync();
+                        if (leafMethodMatch != null) return leafMethodMatch;
+                    }
+
+                    var methodExactMatch = await methodCandidates
                         .OrderByDescending(x => x.IsDefault)
                         .ThenByDescending(x => x.ID)
                         .FirstOrDefaultAsync();

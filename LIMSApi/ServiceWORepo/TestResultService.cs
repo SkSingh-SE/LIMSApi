@@ -1512,6 +1512,11 @@ namespace LIMSApi.ServiceWORepo
                     specimenOrientation = sample.SpecimenOrientation?.Name,
                     productForm = sample.ProductForm?.Name,
                     heatTreatment = sample.ProductCondition?.LinkedHeatTreatment?.Name,
+                    // grade picked on the result screen (assign-grade); the screen reloads limits from it
+                    assignedGradeID = sample.AssignedGradeID,
+                    specificationGradeName = sample.AssignedGradeID.HasValue
+                        ? await _db.SpecificationGrades.AsNoTracking().Where(g => g.ID == sample.AssignedGradeID.Value).Select(g => g.Grade).FirstOrDefaultAsync()
+                        : null,
                     remarks = sample.Remarks,
                     quantity = sample.Quantity,
                     thickness = sample.Thickness,
@@ -5224,36 +5229,42 @@ namespace LIMSApi.ServiceWORepo
             }
         }
 
+        /// <summary>
+        /// A location is identified by its code within the header. The client may send the id of a location it loaded;
+        /// one it sends without an id (a location taken from the layout) is matched to the stored one by that code, so a
+        /// save does not duplicate it and the readings recorded under the code keep their location.
+        /// Stored locations that were not sent again are deactivated (soft delete).
+        /// </summary>
         private async Task SyncLocationsAsync(long headerId, List<TestResultLocationDto> dtos)
         {
             var existing = await _db.TestResultLocations
                 .Where(l => l.TestResultHeaderID == headerId && l.IsActive)
                 .ToListAsync();
-
-            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
-            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
-            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
-            {
-                stale.IsActive = false;
-                stale.ModifiedBy = loggedInUser.EmployeeID;
-                stale.ModifiedOn = DateTime.UtcNow;
-            }
+            var matchedIds = new HashSet<long>();
 
             foreach (var dto in dtos)
             {
+                TestResultLocation? match = null;
                 if (dto.Id > 0)
                 {
-                    var match = existing.FirstOrDefault(l => l.ID == dto.Id);
-                    if (match != null)
-                    {
-                        match.DisplayName = dto.DisplayName;
-                        match.SequenceNo = dto.SequenceNo;
-                        match.IsReportable = dto.IsReportable ?? true;
-                        match.IsVoided = dto.IsVoided ?? false;
-                        match.VoidReason = dto.VoidReason;
-                        match.ModifiedBy = loggedInUser.EmployeeID;
-                        match.ModifiedOn = DateTime.UtcNow;
-                    }
+                    match = existing.FirstOrDefault(l => l.ID == dto.Id && !matchedIds.Contains(l.ID));
+                }
+                if (match == null && !string.IsNullOrWhiteSpace(dto.LocationCode))
+                {
+                    match = existing.FirstOrDefault(l => !matchedIds.Contains(l.ID)
+                        && string.Equals(l.LocationCode, dto.LocationCode, StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (match != null)
+                {
+                    matchedIds.Add(match.ID);
+                    match.DisplayName = dto.DisplayName;
+                    match.SequenceNo = dto.SequenceNo;
+                    match.IsReportable = dto.IsReportable ?? true;
+                    match.IsVoided = dto.IsVoided ?? false;
+                    match.VoidReason = dto.VoidReason;
+                    match.ModifiedBy = loggedInUser.EmployeeID;
+                    match.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
@@ -5275,6 +5286,13 @@ namespace LIMSApi.ServiceWORepo
                     };
                     _db.TestResultLocations.Add(newLoc);
                 }
+            }
+
+            foreach (var stale in existing.Where(x => !matchedIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
             }
         }
 
