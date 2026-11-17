@@ -107,6 +107,24 @@ namespace LIMSApi.Dtos
         public string Status { get; set; }
         public List<ReportTestParameterDto> Parameters { get; set; }
         public List<ReportTestImageDto> Images { get; set; } = new();
+
+        // Execution layout extra data (L1)
+        public string? StatementOfConformity { get; set; }
+        public string? DecisionRuleText { get; set; }
+        public List<ReportTestNoteDto> Notes { get; set; } = new();
+        public List<ReportTestConditionDto> Conditions { get; set; } = new();
+    }
+
+    public class ReportTestNoteDto
+    {
+        public string Label { get; set; } = string.Empty;
+        public string Text { get; set; } = string.Empty;
+    }
+
+    public class ReportTestConditionDto
+    {
+        public string Name { get; set; } = string.Empty;
+        public string Value { get; set; } = string.Empty;
     }
 
     public class ReportTestImageDto

@@ -210,8 +210,9 @@ namespace LIMSApi.Reporting
                     col.Item().PaddingVertical(2);
                 }
 
-                // 7. Conformity Statement
-                if (_data.StatementOfConformity == "Applicable")
+                // 7. Conformity Statement (fallback to inward-level when tests do not provide their own statement)
+                var hasPerTestStatement = _data.TestSections?.Any(s => !string.IsNullOrWhiteSpace(s.StatementOfConformity)) == true;
+                if (!hasPerTestStatement && _data.StatementOfConformity == "Applicable")
                 {
                     col.Item().Element(ComposeConformityStatement);
                     col.Item().PaddingVertical(2);
@@ -581,6 +582,57 @@ namespace LIMSApi.Reporting
                 if (section.Images?.Any() == true)
                 {
                     col.Item().Element(c => ComposeTestImages(c, section));
+                }
+
+                // Statement of Conformity & Decision Rule (per test)
+                if (!string.IsNullOrWhiteSpace(section.StatementOfConformity) || !string.IsNullOrWhiteSpace(section.DecisionRuleText))
+                {
+                    col.Item()
+                        .Background(HeaderBg)
+                        .BorderTop(CellBorderWidth).BorderColor(BorderColor)
+                        .Padding(CellPadding)
+                        .Column(ruleCol =>
+                        {
+                            if (!string.IsNullOrWhiteSpace(section.StatementOfConformity))
+                            {
+                                ruleCol.Item().Text(t =>
+                                {
+                                    t.Span("Statement of Conformity: ").FontSize(FontLabel).Bold();
+                                    t.Span(section.StatementOfConformity).FontSize(FontTableCell);
+                                });
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(section.DecisionRuleText))
+                            {
+                                ruleCol.Item().Text(t =>
+                                {
+                                    t.Span("Decision Rule: ").FontSize(FontLabel).Bold();
+                                    t.Span(section.DecisionRuleText).FontSize(FontTableCell);
+                                });
+                            }
+                        });
+                }
+
+                // Notes / Narratives (per test)
+                if (section.Notes?.Any() == true)
+                {
+                    col.Item()
+                        .BorderTop(CellBorderWidth).BorderColor(BorderColor)
+                        .Padding(CellPadding)
+                        .Column(notesCol =>
+                        {
+                            foreach (var note in section.Notes)
+                            {
+                                if (!string.IsNullOrWhiteSpace(note.Text))
+                                {
+                                    notesCol.Item().Text(t =>
+                                    {
+                                        t.Span($"{note.Label}: ").FontSize(FontLabel).Bold();
+                                        t.Span(note.Text).FontSize(FontTableCell);
+                                    });
+                                }
+                            }
+                        });
                 }
             });
         }
