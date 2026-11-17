@@ -82,5 +82,24 @@ namespace LIMSApi.Controllers
             var data = await _service.GetLayoutTemplateDropdown(testId, searchTerm, pageNo, pageSize);
             return data == null ? NoContent() : Ok(data);
         }
+
+        [HttpPost("{id}/image")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(10 * 1024 * 1024)]
+        public async Task<IActionResult> UploadImage(long id, IFormFile file)
+        {
+            if (file == null || file.Length == 0)
+                return BadRequest(new { success = false, message = "File is required and cannot be empty." });
+
+            if (file.Length > 10L * 1024 * 1024)
+                return BadRequest(new { success = false, message = "Image file size exceeds the 10 MB limit." });
+
+            var validationError = await FileUploadValidator.ValidateAsync(file);
+            if (validationError != null)
+                return BadRequest(new { success = false, message = validationError });
+
+            var url = await _service.UploadLayoutImage(id, file);
+            return Ok(new { success = true, url });
+        }
     }
 }

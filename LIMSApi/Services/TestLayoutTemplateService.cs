@@ -11,14 +11,17 @@ namespace LIMSApi.Services
     {
         private readonly ITestLayoutTemplateRepository _repository;
         private readonly ILogger<TestLayoutTemplateService> _logger;
+        private readonly IWebHostEnvironment _env;
         private LoggedInUserDTO loggedInUser;
 
         public TestLayoutTemplateService(
             ITestLayoutTemplateRepository repository,
-            ILogger<TestLayoutTemplateService> logger)
+            ILogger<TestLayoutTemplateService> logger,
+            IWebHostEnvironment env)
         {
             _repository = repository;
             _logger = logger;
+            _env = env;
             loggedInUser = LoggedInUserProvider.CurrentUser;
         }
 
@@ -245,6 +248,43 @@ namespace LIMSApi.Services
             {
                 // Fallback to existing or 0 if JSON parse encounters partial malformed string
             }
+        }
+
+        public async Task<string> UploadLayoutImage(long id, IFormFile file)
+        {
+            if (file == null || file.Length == 0)
+                throw new ArgumentException("File is required and cannot be empty.");
+
+            if (file.Length > 10L * 1024 * 1024)
+                throw new ArgumentException("Image file size exceeds the 10 MB limit.");
+
+            // Centralized validation — extension check, blocked extensions, MIME match, magic bytes
+            var validationError = await FileUploadValidator.ValidateAsync(file);
+            if (validationError != null)
+                throw new ArgumentException(validationError);
+
+            var extension = Path.GetExtension(file.FileName)?.ToLowerInvariant();
+            if (string.IsNullOrEmpty(extension) || (extension != ".png" && extension != ".jpg" && extension != ".jpeg"))
+                throw new ArgumentException("Only PNG and JPG/JPEG image formats are allowed for layout sketches.");
+
+            var webRoot = _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
+            var uploadDir = Path.Combine(webRoot, "Uploads", "layout-images");
+            if (!Directory.Exists(uploadDir))
+            {
+                Directory.CreateDirectory(uploadDir);
+            }
+
+            var fileName = $"layout_{id}_{Guid.NewGuid():N}{extension}";
+            var filePath = Path.Combine(uploadDir, fileName);
+
+            using (var stream = new FileStream(filePath, FileMode.Create))
+            {
+                await file.CopyToAsync(stream);
+            }
+
+            var relativeUrl = $"/Uploads/layout-images/{fileName}";
+            _logger.LogInformation("Layout image uploaded for layout ID {LayoutId}: {FileName}", id, fileName);
+            return relativeUrl;
         }
     }
 }
