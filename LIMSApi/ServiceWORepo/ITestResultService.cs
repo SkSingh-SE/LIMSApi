@@ -94,6 +94,7 @@ namespace LIMSApi.ServiceWORepo
         // Auto-create TestResultHeaders from approved plan
         // -------------------------------------------------------------
         Task<AutoCreateHeadersResponse> AutoCreateHeadersFromPlanAsync(long planId);
+        Task<object> ResetSampleResultsAsync(long sampleId);
 
         // -------------------------------------------------------------
         // Update plan method / specification from result entry (reselect)

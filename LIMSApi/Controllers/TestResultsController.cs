@@ -441,6 +441,14 @@ namespace LIMSApi.Controllers
             return Ok(new { message = "Submitted for report review successfully." });
         }
 
+        [HttpPost("reset-sample-results/{sampleId}")]
+        [RequirePermission(Permissions.Testing.Perform)]
+        public async Task<IActionResult> ResetSampleResults(long sampleId)
+        {
+            var result = await _service.ResetSampleResultsAsync(sampleId);
+            return Ok(result);
+        }
+
         [HttpPost("verification-list")]
         [RequirePermission(Permissions.Testing.VerifyResult)]
         public async Task<IActionResult> GetVerificationList(PageFilter filter)

@@ -5503,5 +5503,109 @@ namespace LIMSApi.ServiceWORepo
                 }
             }
         }
+
+        /// <summary>
+        /// Resets all test execution results for a sample (clears parameters, readings, observations, images, extra JSON),
+        /// resetting status to 'Under Testing' and re-populating clean, unentered parameters from the test plan.
+        /// </summary>
+        public async Task<object> ResetSampleResultsAsync(long sampleId)
+        {
+            var sample = await _db.SampleDetails
+                .Include(s => s.TestPlans)
+                .FirstOrDefaultAsync(s => s.ID == sampleId && s.IsActive);
+
+            if (sample == null)
+            {
+                throw new KeyNotFoundException($"Sample {sampleId} not found.");
+            }
+
+            var headers = await _db.TestResultHeaders
+                .Include(h => h.Parameters)
+                .Where(h => h.SampleID == sampleId && h.IsActive)
+                .ToListAsync();
+
+            if (headers.Any())
+            {
+                var headerIds = headers.Select(h => h.ID).ToList();
+
+                // 1. Remove parameters
+                var pParams = await _db.TestResultParameters.Where(p => headerIds.Contains(p.TestResultHeaderID)).ToListAsync();
+                _db.TestResultParameters.RemoveRange(pParams);
+
+                // 2. Remove readings
+                var readings = await _db.TestResultReadings.Where(r => headerIds.Contains(r.TestResultHeaderID)).ToListAsync();
+                _db.TestResultReadings.RemoveRange(readings);
+
+                // 3. Remove locations
+                var locations = await _db.TestResultLocations.Where(l => headerIds.Contains(l.TestResultHeaderID)).ToListAsync();
+                _db.TestResultLocations.RemoveRange(locations);
+
+                // 4. Remove traverse points
+                var points = await _db.TestResultTraversePoints.Where(tp => headerIds.Contains(tp.TestResultHeaderID)).ToListAsync();
+                _db.TestResultTraversePoints.RemoveRange(points);
+
+                // 5. Remove images
+                var images = await _db.TestResultImages.Where(i => headerIds.Contains(i.TestResultHeaderID)).ToListAsync();
+                _db.TestResultImages.RemoveRange(images);
+
+                // 6. Remove observations
+                var obs = await _db.TestResultObservations.Where(o => headerIds.Contains(o.TestResultHeaderID)).ToListAsync();
+                _db.TestResultObservations.RemoveRange(obs);
+
+                // 7. Remove checklist items
+                var checklist = await _db.TestResultChecklistItems.Where(c => headerIds.Contains(c.TestResultHeaderID)).ToListAsync();
+                _db.TestResultChecklistItems.RemoveRange(checklist);
+
+                // 8. Reset header fields to initial state
+                foreach (var h in headers)
+                {
+                    h.ExecutionExtraJson = null;
+                    h.PricingDimensionValue = null;
+                    h.LayoutSnapshotJson = null;
+                    h.LayoutTemplateId = null;
+                    h.LayoutVersion = null;
+                    h.Status = "Under Testing";
+                    h.IsOverallPass = null;
+                    h.StartedAt = null;
+                    h.CompletedAt = null;
+                    h.StartedBy = null;
+                    h.TestStartTime = null;
+                    h.TestEndTime = null;
+                    h.PerformedByName = null;
+                    h.PerformedById = null;
+                    h.ApprovedAt = null;
+                    h.ApprovedById = null;
+                    h.ApprovalHash = null;
+                    h.Remarks = null;
+                    h.ModifiedBy = loggedInUser.EmployeeID;
+                    h.ModifiedOn = DateTime.UtcNow;
+                }
+
+                await _db.SaveChangesAsync();
+            }
+
+            // 9. Reset Sample status
+            sample.SampleStatus = "Under Testing";
+            sample.ModifiedBy = loggedInUser.EmployeeID;
+            sample.ModifiedOn = DateTime.UtcNow;
+            await _db.SaveChangesAsync();
+
+            // 10. Re-populate clean parameter rows from the plan
+            var planIds = sample.TestPlans.Select(tp => tp.ID).ToList();
+            var reloadedHeadersCount = 0;
+            foreach (var planId in planIds)
+            {
+                var autoRes = await AutoCreateHeadersFromPlanAsync(planId);
+                reloadedHeadersCount += autoRes.HeadersCreated;
+            }
+
+            return new
+            {
+                Success = true,
+                Message = $"Reset test execution data for Sample {sample.SampleNo}. Clean parameters re-populated.",
+                HeadersReset = headers.Count,
+                SampleStatus = sample.SampleStatus
+            };
+        }
     }
 }
