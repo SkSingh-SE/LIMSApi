@@ -1241,6 +1241,8 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                pricingDimensionValue = header.PricingDimensionValue,
+                                selectedPricingType = header.SelectedPricingType,
                                 specDimensionalFactorID = header.SpecDimensionalFactorID,
                                 specDimLowerSymbol = header.SpecDimLowerSymbol,
                                 specDimLowerValue = header.SpecDimLowerValue,
@@ -1424,6 +1426,8 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                pricingDimensionValue = header.PricingDimensionValue,
+                                selectedPricingType = header.SelectedPricingType,
                                 specDimensionalFactorID = header.SpecDimensionalFactorID,
                                 specDimLowerSymbol = header.SpecDimLowerSymbol,
                                 specDimLowerValue = header.SpecDimLowerValue,
@@ -2115,66 +2119,108 @@ namespace LIMSApi.ServiceWORepo
                     var quantity = method.Quantity > 0 ? method.Quantity : 1;
                     var rootLabTestId = await ResolveRootFromGeneralMethodAsync(method.LaboratoryTestID);
 
-                    // Count existing headers to avoid duplicates. The second LaboratoryTestID match keeps older headers
-                    // that stored the sub-group id as LaboratoryTestID; the TestID check stops a different test that
-                    // shares the same number from being counted.
                     var methodTestId = method.LaboratoryTestID;
-                    var existingCount = await _db.TestResultHeaders.CountAsync(h =>
-                        h.SampleID == sampleId &&
-                        h.TestPlanID == planId &&
-                        (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == methodTestId) &&
-                        (h.TestID == null || h.TestID == methodTestId));
+                    var existingHeader = await _db.TestResultHeaders
+                        .Include(h => h.Parameters)
+                        .FirstOrDefaultAsync(h =>
+                            h.SampleID == sampleId &&
+                            h.TestPlanID == planId &&
+                            (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == methodTestId) &&
+                            (h.TestID == null || h.TestID == methodTestId));
 
-                    var headersToCreate = quantity - existingCount;
-                    if (headersToCreate <= 0) continue;
-
-                    // Next sequence over every row with the unique key (Sample, LabTest, Plan), including other methods and inactive rows
-                    var baseSeq = await _db.TestResultHeaders
-                        .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == planId)
-                        .Select(h => (int?)h.SequenceNo)
-                        .MaxAsync() ?? 0;
-
-                    // Build parameters using ISO 17025 hybrid approach
-                    var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
-
-                    for (int i = 0; i < headersToCreate; i++)
+                    if (existingHeader == null)
                     {
+                        // 1 Planned Test Row = 1 TestResultHeader
+                        var baseSeq = await _db.TestResultHeaders
+                            .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == planId)
+                            .Select(h => (int?)h.SequenceNo)
+                            .MaxAsync() ?? 0;
+
+                        // Build parameters using ISO 17025 hybrid approach
+                        var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
+
                         var header = new TestResultHeader
                         {
                             SampleID = sampleId,
                             LaboratoryTestID = rootLabTestId,
                             TestID = method.LaboratoryTestID,
                             TestPlanID = planId,
-                            SequenceNo = baseSeq + i + 1, // Next free specimen number for this key
+                            SequenceNo = baseSeq + 1,
                             CreatedBy = loggedInUser.EmployeeID,
                             CreatedOn = DateTime.UtcNow,
                             Status = "Pending"
                         };
 
-                        // Clone parameters for each header
-                        foreach (var p in parameters)
+                        // Clone parameters for each specimen index 0..quantity-1
+                        for (int s = 0; s < quantity; s++)
                         {
-                            header.Parameters.Add(new TestResultParameter
+                            foreach (var p in parameters)
                             {
-                                ParameterID = p.ParameterID,
-                                ParameterName = p.ParameterName,
-                                Unit = p.Unit ?? string.Empty,
-                                Value = null,
-                                Formula = p.Formula,
-                                IsCalculated = p.IsCalculated,
-                                IsAdditional = false,
-                                MinValue = p.MinValue,
-                                MaxValue = p.MaxValue,
-                                SpecMinValue = p.SpecMinValue,
-                                SpecMaxValue = p.SpecMaxValue,
-                                AcceptanceCriteria = p.AcceptanceCriteria,
-                                SpecificationLineID = p.SpecificationLineID,
-                                ParameterType = p.ParameterType,
-                            });
+                                header.Parameters.Add(new TestResultParameter
+                                {
+                                    ParameterID = p.ParameterID,
+                                    ParameterName = p.ParameterName,
+                                    Unit = p.Unit ?? string.Empty,
+                                    Value = null,
+                                    Formula = p.Formula,
+                                    FormulaExpression = p.Formula,
+                                    IsCalculated = p.IsCalculated,
+                                    IsAdditional = false,
+                                    MinValue = p.MinValue,
+                                    MaxValue = p.MaxValue,
+                                    SpecMinValue = p.SpecMinValue,
+                                    SpecMaxValue = p.SpecMaxValue,
+                                    AcceptanceCriteria = p.AcceptanceCriteria,
+                                    SpecificationLineID = p.SpecificationLineID,
+                                    ParameterType = p.ParameterType,
+                                    DecimalPrecision = p.DecimalPrecision,
+                                    IsReportable = p.IsReportable,
+                                    SpecimenIndex = s
+                                });
+                            }
                         }
 
                         _db.TestResultHeaders.Add(header);
                         response.HeadersCreated++;
+                    }
+                    else
+                    {
+                        // Header already exists; ensure specimen parameter rows exist up to planned quantity
+                        var currentMaxSpec = existingHeader.Parameters.Any()
+                            ? (existingHeader.Parameters.Max(p => p.SpecimenIndex ?? 0) + 1)
+                            : 0;
+
+                        if (quantity > currentMaxSpec)
+                        {
+                            var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
+                            for (int s = currentMaxSpec; s < quantity; s++)
+                            {
+                                foreach (var p in parameters)
+                                {
+                                    existingHeader.Parameters.Add(new TestResultParameter
+                                    {
+                                        ParameterID = p.ParameterID,
+                                        ParameterName = p.ParameterName,
+                                        Unit = p.Unit ?? string.Empty,
+                                        Value = null,
+                                        Formula = p.Formula,
+                                        FormulaExpression = p.Formula,
+                                        IsCalculated = p.IsCalculated,
+                                        IsAdditional = false,
+                                        MinValue = p.MinValue,
+                                        MaxValue = p.MaxValue,
+                                        SpecMinValue = p.SpecMinValue,
+                                        SpecMaxValue = p.SpecMaxValue,
+                                        AcceptanceCriteria = p.AcceptanceCriteria,
+                                        SpecificationLineID = p.SpecificationLineID,
+                                        ParameterType = p.ParameterType,
+                                        DecimalPrecision = p.DecimalPrecision,
+                                        IsReportable = p.IsReportable,
+                                        SpecimenIndex = s
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
