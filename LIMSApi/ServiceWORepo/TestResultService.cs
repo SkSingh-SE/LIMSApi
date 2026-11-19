@@ -1101,7 +1101,11 @@ namespace LIMSApi.ServiceWORepo
                                     convertedValue = p.ConvertedValue,
                                     selectedUnit = p.SelectedUnit,
                                     inputType = inputType,
-                                    dropdownOptions = dropdownOpts
+                                    dropdownOptions = dropdownOpts,
+                                    expandedUncertainty = p.ExpandedUncertainty,
+                                    coverageFactor = p.CoverageFactor,
+                                    isWithinNablScope = p.IsWithinNablScope,
+                                    nablScopeStatus = p.NablScopeStatus
                                 });
                             }
 
@@ -1268,7 +1272,11 @@ namespace LIMSApi.ServiceWORepo
                                     convertedValue = p.ConvertedValue,
                                     selectedUnit = p.SelectedUnit,
                                     inputType = inputType,
-                                    dropdownOptions = dropdownOpts
+                                    dropdownOptions = dropdownOpts,
+                                    expandedUncertainty = p.ExpandedUncertainty,
+                                    coverageFactor = p.CoverageFactor,
+                                    isWithinNablScope = p.IsWithinNablScope,
+                                    nablScopeStatus = p.NablScopeStatus
                                 });
                             }
 
