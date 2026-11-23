@@ -71,18 +71,26 @@ namespace LIMSApi.Repositories
                             from pu in puJoin.DefaultIfEmpty()
                             join eq in _context.EquipmentTypeMasters on c.DefaultEquipmentTypeID equals eq.ID into eqJoin
                             from eq in eqJoin.DefaultIfEmpty()
+                            join tm in _context.TestMethodSpecifications on c.DefaultTestMethodID equals tm.ID into tmJoin
+                            from tm in tmJoin.DefaultIfEmpty()
                             select new
                             {
                                 c.ID,
                                 c.Name,
                                 c.Code,
-                                c.FactorType,
+                                FactorType = c.FactorType ?? "Measured",
                                 c.ParameterUnitID,
+                                Unit = pu != null ? pu.Name : null,
                                 UnitName = pu != null ? pu.Name : null,
                                 ParameterUnit = pu != null ? new { pu.ID, pu.Name } : null,
                                 c.DefaultEquipmentTypeID,
+                                DefaultEquipment = eq != null ? eq.Name : null,
                                 DefaultEquipmentTypeName = eq != null ? eq.Name : null,
                                 DefaultEquipmentType = eq != null ? new { eq.ID, eq.Name } : null,
+                                c.DefaultTestMethodID,
+                                DefaultTestMethodName = tm != null ? tm.Name : null,
+                                DefaultTestMethod = tm != null ? new { tm.ID, tm.Name } : null,
+                                c.Instrument,
                                 c.ToleranceType,
                                 c.IsActive,
                                 c.CreatedBy,
@@ -93,17 +101,39 @@ namespace LIMSApi.Repositories
                                 ModifiedByName = empMod != null ? empMod.Name : (empCre != null ? empCre.Name : null)
                             };
 
+            if (filter.Filter != null)
+            {
+                foreach (var f in filter.Filter)
+                {
+                    if (string.Equals(f.Column, "unit", StringComparison.OrdinalIgnoreCase))
+                        f.Column = "UnitName";
+                    else if (string.Equals(f.Column, "defaultEquipment", StringComparison.OrdinalIgnoreCase))
+                        f.Column = "DefaultEquipmentTypeName";
+                }
+            }
+
             var _query = baseQuery.AsQueryable().ApplyFilters(filter.Filter);
 
             if (!string.IsNullOrWhiteSpace(filter.searchTerm))
             {
                 var search = filter.searchTerm.Trim();
-                _query = _query.Where(x => (x.Name != null && x.Name.Contains(search)) || (x.Code != null && x.Code.Contains(search)));
+                _query = _query.Where(x => (x.Name != null && x.Name.Contains(search)) ||
+                (x.Code != null && x.Code.Contains(search)) ||
+                (x.UnitName != null && x.UnitName.Contains(search)) ||
+                (x.DefaultTestMethodName != null && x.DefaultTestMethodName.Contains(search)) ||
+                (x.Instrument != null && x.Instrument.Contains(search)) ||
+                (x.ToleranceType != null && x.ToleranceType.Contains(search)));
             }
 
-            if (filter.SortByColumn != null)
+            if (!string.IsNullOrWhiteSpace(filter.SortByColumn))
             {
-                _query = _query.OrderBy($"{filter.SortByColumn} {(filter.SortOrder == "asc" ? "ascending" : "descending")}");
+                var sortCol = filter.SortByColumn.Trim();
+                if (string.Equals(sortCol, "unit", StringComparison.OrdinalIgnoreCase))
+                    sortCol = "UnitName";
+                else if (string.Equals(sortCol, "defaultEquipment", StringComparison.OrdinalIgnoreCase))
+                    sortCol = "DefaultEquipmentTypeName";
+
+                _query = _query.OrderBy($"{sortCol} {(filter.SortOrder == "asc" ? "ascending" : "descending")}");
             }
 
             return await _query.Cast<object>().ToPagedAsync(filter);
