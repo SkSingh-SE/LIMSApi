@@ -170,6 +170,7 @@ namespace LIMSApi.ServiceWORepo
 
                 // True only when the lab technician can actively perform / update test results
                 CanPerformTesting = x.SampleStatus == SampleStatus.REQUEST_APPROVED.ToString()
+                    || x.SampleStatus == "UNDER_TESTING"
                     || x.SampleStatus == SampleStatus.TESTING_IN_PROGRESS.ToString()
                     || x.SampleStatus == SampleStatus.TESTING_VERIFICATION_REJECTED.ToString()
             }).ToList<object>();
@@ -937,13 +938,18 @@ namespace LIMSApi.ServiceWORepo
                             }
                         }
 
-                        // On-demand: create missing specimen headers
+                        // On-demand: create missing specimen headers (safe monotonic SequenceNo — do not rely on mutating headers.Count)
                         if (headers.Count < quantity)
                         {
                             var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
-                            var maxSeq = headers.Any() ? headers.Max(h => h.SequenceNo) : 0;
+                            var existingSeqs = await _db.TestResultHeaders
+                                .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == plan.ID)
+                                .Select(h => h.SequenceNo)
+                                .ToListAsync();
+                            var nextSeq = existingSeqs.Any() ? existingSeqs.Max() + 1 : 1;
+                            var missingCount = quantity - headers.Count;
 
-                            for (int i = headers.Count; i < quantity; i++)
+                            for (int i = 0; i < missingCount; i++)
                             {
                                 var newHeader = new TestResultHeader
                                 {
@@ -951,7 +957,7 @@ namespace LIMSApi.ServiceWORepo
                                     LaboratoryTestID = rootLabTestId,
                                     TestID = labTestId,
                                     TestPlanID = plan.ID,
-                                    SequenceNo = maxSeq + (i - headers.Count) + 1,
+                                    SequenceNo = nextSeq++,
                                     CreatedBy = loggedInUser.EmployeeID,
                                     CreatedOn = DateTime.UtcNow,
                                     Status = "Pending"
