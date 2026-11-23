@@ -108,6 +108,25 @@ namespace LIMSApi.Models
         // ----- UI State & Transient Extras -----
         public string? ExecutionExtraJson { get; set; }
 
+        // ----- Specification conditions chosen on the result-entry left rail -----
+        // Used to pick the right specification line (limits) per parameter and printed on the report.
+        public long? SpecDimensionalFactorID { get; set; }
+        [MaxLength(10)]
+        public string? SpecDimLowerSymbol { get; set; }
+        [Column(TypeName = "decimal(18,6)")]
+        public decimal? SpecDimLowerValue { get; set; }
+        [MaxLength(10)]
+        public string? SpecDimUpperSymbol { get; set; }
+        [Column(TypeName = "decimal(18,6)")]
+        public decimal? SpecDimUpperValue { get; set; }
+        public long? SpecHeatTreatmentID { get; set; }
+        public long? SpecProductConditionID1 { get; set; }
+        public long? SpecProductConditionID2 { get; set; }
+        public long? SpecProductSizeMasterID { get; set; }
+        [MaxLength(200)]
+        public string? SpecTestCondition { get; set; }
+        public long? SpecSpecimenOrientationID { get; set; }
+
         // ----- Optimistic Concurrency Token -----
         [Timestamp]
         public byte[]? RowVersion { get; set; }
@@ -129,6 +148,18 @@ namespace LIMSApi.Models
         public virtual SampleDetail? Sample { get; set; }
         [ForeignKey(nameof(RetestOfHeaderId))]
         public virtual TestResultHeader? RetestOfHeader { get; set; }
+        [ForeignKey(nameof(SpecDimensionalFactorID))]
+        public virtual DimensionalFactorMaster? SpecDimensionalFactor { get; set; }
+        [ForeignKey(nameof(SpecHeatTreatmentID))]
+        public virtual HeatTreatmentMaster? SpecHeatTreatment { get; set; }
+        [ForeignKey(nameof(SpecProductConditionID1))]
+        public virtual ProductConditionMaster? SpecProductCondition1 { get; set; }
+        [ForeignKey(nameof(SpecProductConditionID2))]
+        public virtual ProductConditionMaster? SpecProductCondition2 { get; set; }
+        [ForeignKey(nameof(SpecProductSizeMasterID))]
+        public virtual ProductSizeMaster? SpecProductSize { get; set; }
+        [ForeignKey(nameof(SpecSpecimenOrientationID))]
+        public virtual SpecimenOrientationMaster? SpecSpecimenOrientation { get; set; }
         [ForeignKey(nameof(LayoutTemplateId))]
         public virtual TestLayoutTemplate? LayoutTemplate { get; set; }
     }

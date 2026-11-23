@@ -1,4 +1,4 @@
-﻿using System.Linq.Dynamic.Core;
+using System.Linq.Dynamic.Core;
 using LIMSApi.Data;
 using LIMSApi.Dtos;
 using LIMSApi.Helpers;
@@ -82,8 +82,16 @@ namespace LIMSApi.Repositories
                 }
                 else
                 {
-                    var search = searchTerm.Trim();
-                    _query = _query.Where(x => (x.Name != null && x.Name.Contains(search)));
+                    var trimmed = searchTerm.Trim();
+                    var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (tokens.Length > 0)
+                    {
+                        foreach (var token in tokens)
+                        {
+                            var t = token;
+                            _query = _query.Where(x => (x.Name != null && x.Name.Contains(t)));
+                        }
+                    }
                 }
             }
 
@@ -114,8 +122,16 @@ namespace LIMSApi.Repositories
                     _query = _query.Where(x => x.ID == exactId);
                 else
                 {
-                    var search = searchTerm.Trim();
-                    _query = _query.Where(x => x.Name != null && x.Name.Contains(search));
+                    var trimmed = searchTerm.Trim();
+                    var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (tokens.Length > 0)
+                    {
+                        foreach (var token in tokens)
+                        {
+                            var t = token;
+                            _query = _query.Where(x => x.Name != null && x.Name.Contains(t));
+                        }
+                    }
                 }
             }
 
@@ -141,8 +157,16 @@ namespace LIMSApi.Repositories
                     _query = _query.Where(x => x.ID == exactId);
                 else
                 {
-                    var search = searchTerm.Trim();
-                    _query = _query.Where(x => x.Name != null && x.Name.Contains(search));
+                    var trimmed = searchTerm.Trim();
+                    var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (tokens.Length > 0)
+                    {
+                        foreach (var token in tokens)
+                        {
+                            var t = token;
+                            _query = _query.Where(x => x.Name != null && x.Name.Contains(t));
+                        }
+                    }
                 }
             }
 

@@ -1311,7 +1311,7 @@ namespace LIMSApi.ServiceWORepo
                         Priority = "Critical",
                         CreatedAt = testResult.CreatedOn,
                         IsRead = false,
-                        ActionUrl = $"/testing/results/{testResult.ID}",
+                        ActionUrl = $"/test-result/entry/{sample?.ID ?? 0}?mode=view&headerId={testResult.ID}",
                         Metadata = new Dictionary<string, object>
                         {
                             { "Source", "UrgentTesting" },

@@ -58,16 +58,44 @@ namespace LIMSApi.Dtos
         // UI transient state & SVG curves
         public string? ExecutionExtraJson { get; set; }
 
+        // Specification conditions chosen on the left rail
+        public long? SpecDimensionalFactorID { get; set; }
+        public string? SpecDimLowerSymbol { get; set; }
+        public decimal? SpecDimLowerValue { get; set; }
+        public string? SpecDimUpperSymbol { get; set; }
+        public decimal? SpecDimUpperValue { get; set; }
+        public long? SpecHeatTreatmentID { get; set; }
+        public long? SpecProductConditionID1 { get; set; }
+        public long? SpecProductConditionID2 { get; set; }
+        public long? SpecProductSizeMasterID { get; set; }
+        public string? SpecTestCondition { get; set; }
+        public long? SpecSpecimenOrientationID { get; set; }
+
         // Concurrency token
         public byte[]? RowVersion { get; set; }
 
         public List<TestResultParameterDto> Parameters { get; set; } = new();
-        public List<TestResultReadingDto> Readings { get; set; } = new();
-        public List<TestResultLocationDto> Locations { get; set; } = new();
-        public List<TestResultTraversePointDto> TraversePoints { get; set; } = new();
-        public List<TestResultChecklistItemDto> Checklist { get; set; } = new();
-        public List<TestResultObservationDto> Observations { get; set; } = new();
+
+        // Saved rows the user removed on the screen (e.g. specimen count lowered). Only rows without a value are deleted.
+        public List<long>? RemovedParameterIds { get; set; }
+
+        // Subset of RemovedParameterIds the user confirmed to remove although the row holds a result (value / remarks).
+        // The old value goes to the audit trail. Rows with readings are still refused.
+        public List<long>? DiscardedParameterIds { get; set; }
+
+        public List<TestResultReadingDto>? Readings { get; set; }
+        public List<TestResultLocationDto>? Locations { get; set; }
+        public List<TestResultTraversePointDto>? TraversePoints { get; set; }
+        public List<TestResultChecklistItemDto>? Checklist { get; set; }
+        public List<TestResultObservationDto>? Observations { get; set; }
     }
+    /// <summary>Result of a save for one test: the header ID and the saved row IDs in the order they were sent.</summary>
+    public class SavedTestResultGroupDto
+    {
+        public long HeaderId { get; set; }
+        public List<long> ParameterIds { get; set; } = new();
+    }
+
     public class TestResultParameterDto
     {
         public long Id { get; set; }                 // TestResultParameter.ID
@@ -84,6 +112,13 @@ namespace LIMSApi.Dtos
         // Specification limits
         public decimal? MinValue { get; set; }
         public decimal? MaxValue { get; set; }
+
+        // Limit source of the row: the spec line the screen applied and the limits it took from it.
+        // Only written when SpecFieldsSent is true (a sender that does not know these fields leaves them untouched).
+        public decimal? SpecMinValue { get; set; }
+        public decimal? SpecMaxValue { get; set; }
+        public string? AcceptanceCriteria { get; set; }
+        public bool? SpecFieldsSent { get; set; }
 
         // Evaluation flags
         public bool? IsWithinLimit { get; set; } = false;     // true / false based on min-max
@@ -114,6 +149,9 @@ namespace LIMSApi.Dtos
         public decimal? ConvertedValue { get; set; }
         public string? SelectedUnit { get; set; }
         public string? TestMethodUsed { get; set; }
+
+        // Specimen this row belongs to (0 = S1). Null = not sent; the saved value is kept.
+        public int? SpecimenIndex { get; set; }
     }
 
     public class TestResultReadingDto
