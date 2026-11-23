@@ -1012,30 +1012,49 @@ namespace LIMSApi.ServiceWORepo
                             }
                         }
 
-                        // On-demand: create missing specimen headers (safe monotonic SequenceNo — do not rely on mutating headers.Count)
-                        if (headers.Count < quantity)
+                        // Collapse legacy unentered duplicate headers into the single canonical header (L8.1: 1 Planned Test Row = 1 TestResultHeader)
+                        if (headers.Count > 1)
+                        {
+                            var duplicatePending = headers.Skip(1)
+                                .Where(h => (h.Status == "Pending" || h.Status == "Under Testing")
+                                         && h.Parameters.All(p => p.Value == null && string.IsNullOrEmpty(p.Remarks))
+                                         && !h.Images.Any())
+                                .ToList();
+                            if (duplicatePending.Any())
+                            {
+                                foreach (var dup in duplicatePending)
+                                {
+                                    if (dup.Parameters.Any())
+                                        _db.TestResultParameters.RemoveRange(dup.Parameters);
+                                    _db.TestResultHeaders.Remove(dup);
+                                    headers.Remove(dup);
+                                }
+                                await _db.SaveChangesAsync();
+                            }
+                        }
+
+                        // On-demand: create 1 TestResultHeader per planned method row and clone specimen parameters 0..quantity-1
+                        if (!headers.Any())
                         {
                             var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
                             var maxSeq = await _db.TestResultHeaders
                                 .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == plan.ID)
                                 .Select(h => (int?)h.SequenceNo)
                                 .MaxAsync() ?? 0;
-                            var nextSeq = maxSeq + 1;
-                            var missingCount = quantity - headers.Count;
 
-                            for (int i = 0; i < missingCount; i++)
+                            var newHeader = new TestResultHeader
                             {
-                                var newHeader = new TestResultHeader
-                                {
-                                    SampleID = sampleId,
-                                    LaboratoryTestID = rootLabTestId,
-                                    TestID = labTestId,
-                                    TestPlanID = plan.ID,
-                                    SequenceNo = nextSeq++,
-                                    CreatedBy = loggedInUser.EmployeeID,
-                                    CreatedOn = DateTime.UtcNow,
-                                    Status = "Pending"
-                                };
+                                SampleID = sampleId,
+                                LaboratoryTestID = rootLabTestId,
+                                TestID = labTestId,
+                                TestPlanID = plan.ID,
+                                SequenceNo = maxSeq + 1,
+                                CreatedBy = loggedInUser.EmployeeID,
+                                CreatedOn = DateTime.UtcNow,
+                                Status = "Pending"
+                            };
+                            for (int s = 0; s < quantity; s++)
+                            {
                                 foreach (var p in parameters)
                                 {
                                     newHeader.Parameters.Add(new TestResultParameter
@@ -1045,6 +1064,7 @@ namespace LIMSApi.ServiceWORepo
                                         Unit = p.Unit ?? string.Empty,
                                         Value = null,
                                         Formula = p.Formula,
+                                        FormulaExpression = p.Formula,
                                         IsCalculated = p.IsCalculated,
                                         IsAdditional = false,
                                         MinValue = p.MinValue,
@@ -1054,11 +1074,14 @@ namespace LIMSApi.ServiceWORepo
                                         AcceptanceCriteria = p.AcceptanceCriteria,
                                         SpecificationLineID = p.SpecificationLineID,
                                         ParameterType = p.ParameterType,
+                                        DecimalPrecision = p.DecimalPrecision,
+                                        IsReportable = p.IsReportable,
+                                        SpecimenIndex = s
                                     });
                                 }
-                                _db.TestResultHeaders.Add(newHeader);
-                                headers.Add(newHeader);
                             }
+                            _db.TestResultHeaders.Add(newHeader);
+                            headers.Add(newHeader);
                             await _db.SaveChangesAsync();
                         }
 
@@ -1088,28 +1111,75 @@ namespace LIMSApi.ServiceWORepo
                             if (needsRepopulation)
                             {
                                 var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
-                                foreach (var p in parameters)
+                                for (int s = 0; s < quantity; s++)
                                 {
-                                    header.Parameters.Add(new TestResultParameter
+                                    foreach (var p in parameters)
                                     {
-                                        ParameterID = p.ParameterID,
-                                        ParameterName = p.ParameterName,
-                                        Unit = p.Unit ?? string.Empty,
-                                        Value = null,
-                                        Formula = p.Formula,
-                                        IsCalculated = p.IsCalculated,
-                                        IsAdditional = false,
-                                        MinValue = p.MinValue,
-                                        MaxValue = p.MaxValue,
-                                        SpecMinValue = p.SpecMinValue,
-                                        SpecMaxValue = p.SpecMaxValue,
-                                        AcceptanceCriteria = p.AcceptanceCriteria,
-                                        SpecificationLineID = p.SpecificationLineID,
-                                        ParameterType = p.ParameterType,
-                                        IsReportable = p.IsReportable
-                                    });
+                                        header.Parameters.Add(new TestResultParameter
+                                        {
+                                            ParameterID = p.ParameterID,
+                                            ParameterName = p.ParameterName,
+                                            Unit = p.Unit ?? string.Empty,
+                                            Value = null,
+                                            Formula = p.Formula,
+                                            FormulaExpression = p.Formula,
+                                            IsCalculated = p.IsCalculated,
+                                            IsAdditional = false,
+                                            MinValue = p.MinValue,
+                                            MaxValue = p.MaxValue,
+                                            SpecMinValue = p.SpecMinValue,
+                                            SpecMaxValue = p.SpecMaxValue,
+                                            AcceptanceCriteria = p.AcceptanceCriteria,
+                                            SpecificationLineID = p.SpecificationLineID,
+                                            ParameterType = p.ParameterType,
+                                            DecimalPrecision = p.DecimalPrecision,
+                                            IsReportable = p.IsReportable,
+                                            SpecimenIndex = s
+                                        });
+                                    }
                                 }
                                 anyParamsAdded = true;
+                            }
+                            else if (headers.Count == 1 && quantity > 1 && header.Parameters.Any())
+                            {
+                                foreach (var existingParam in header.Parameters.Where(p => p.SpecimenIndex == null))
+                                {
+                                    existingParam.SpecimenIndex = 0;
+                                    anyParamsAdded = true;
+                                }
+                                var currentMaxSpec = header.Parameters.Max(p => p.SpecimenIndex ?? 0) + 1;
+                                if (quantity > currentMaxSpec && (header.Status == "Pending" || header.Status == "Under Testing"))
+                                {
+                                    var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
+                                    for (int s = currentMaxSpec; s < quantity; s++)
+                                    {
+                                        foreach (var p in parameters)
+                                        {
+                                            header.Parameters.Add(new TestResultParameter
+                                            {
+                                                ParameterID = p.ParameterID,
+                                                ParameterName = p.ParameterName,
+                                                Unit = p.Unit ?? string.Empty,
+                                                Value = null,
+                                                Formula = p.Formula,
+                                                FormulaExpression = p.Formula,
+                                                IsCalculated = p.IsCalculated,
+                                                IsAdditional = false,
+                                                MinValue = p.MinValue,
+                                                MaxValue = p.MaxValue,
+                                                SpecMinValue = p.SpecMinValue,
+                                                SpecMaxValue = p.SpecMaxValue,
+                                                AcceptanceCriteria = p.AcceptanceCriteria,
+                                                SpecificationLineID = p.SpecificationLineID,
+                                                ParameterType = p.ParameterType,
+                                                DecimalPrecision = p.DecimalPrecision,
+                                                IsReportable = p.IsReportable,
+                                                SpecimenIndex = s
+                                            });
+                                        }
+                                    }
+                                    anyParamsAdded = true;
+                                }
                             }
                         }
                         if (anyParamsAdded)
@@ -5564,29 +5634,37 @@ namespace LIMSApi.ServiceWORepo
                 var checklist = await _db.TestResultChecklistItems.Where(c => headerIds.Contains(c.TestResultHeaderID)).ToListAsync();
                 _db.TestResultChecklistItems.RemoveRange(checklist);
 
-                // 8. Reset header fields to initial state
-                foreach (var h in headers)
+                // 8. Collapse duplicate headers per (TestPlanID, TestID ?? LaboratoryTestID) and reset canonical header fields
+                var groupedHeaders = headers.GroupBy(h => new { h.TestPlanID, MethodId = h.TestID ?? h.LaboratoryTestID });
+                foreach (var group in groupedHeaders)
                 {
-                    h.ExecutionExtraJson = null;
-                    h.PricingDimensionValue = null;
-                    h.LayoutSnapshotJson = null;
-                    h.LayoutTemplateId = null;
-                    h.LayoutVersion = null;
-                    h.Status = "Under Testing";
-                    h.IsOverallPass = null;
-                    h.StartedAt = null;
-                    h.CompletedAt = null;
-                    h.StartedBy = null;
-                    h.TestStartTime = null;
-                    h.TestEndTime = null;
-                    h.PerformedByName = null;
-                    h.PerformedById = null;
-                    h.ApprovedAt = null;
-                    h.ApprovedById = null;
-                    h.ApprovalHash = null;
-                    h.Remarks = null;
-                    h.ModifiedBy = loggedInUser.EmployeeID;
-                    h.ModifiedOn = DateTime.UtcNow;
+                    var ordered = group.OrderBy(h => h.SequenceNo).ToList();
+                    var primary = ordered.First();
+                    primary.ExecutionExtraJson = null;
+                    primary.PricingDimensionValue = null;
+                    primary.LayoutSnapshotJson = null;
+                    primary.LayoutTemplateId = null;
+                    primary.LayoutVersion = null;
+                    primary.Status = "Under Testing";
+                    primary.IsOverallPass = null;
+                    primary.StartedAt = null;
+                    primary.CompletedAt = null;
+                    primary.StartedBy = null;
+                    primary.TestStartTime = null;
+                    primary.TestEndTime = null;
+                    primary.PerformedByName = null;
+                    primary.PerformedById = null;
+                    primary.ApprovedAt = null;
+                    primary.ApprovedById = null;
+                    primary.ApprovalHash = null;
+                    primary.Remarks = null;
+                    primary.ModifiedBy = loggedInUser.EmployeeID;
+                    primary.ModifiedOn = DateTime.UtcNow;
+
+                    if (ordered.Count > 1)
+                    {
+                        _db.TestResultHeaders.RemoveRange(ordered.Skip(1));
+                    }
                 }
 
                 await _db.SaveChangesAsync();
