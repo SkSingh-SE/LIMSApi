@@ -239,22 +239,30 @@ namespace LIMSApi.ServiceWORepo
 
                     if (header == null) continue;
 
-                    bool allInScope = true;
+                    bool anyInScope = false;
+                    bool anyOutOfScope = false;
 
                     foreach (var scopeResult in scopeResults)
                     {
-                        var param = header.Parameters.FirstOrDefault(p => p.ParameterID == scopeResult.ParameterId);
-                        if (param == null) continue;
+                        var matchingParams = header.Parameters.Where(p => p.ParameterID == scopeResult.ParameterId).ToList();
+                        if (matchingParams.Count == 0) continue;
 
-                        param.IsWithinNablScope = scopeResult.ScopeStatus == "WithinScope";
-                        param.NablScopeStatus = scopeResult.ScopeStatus;
-                        param.LabScopeSpecParamId = scopeResult.LabScopeSpecParamId;
+                        foreach (var param in matchingParams)
+                        {
+                            param.IsWithinNablScope = scopeResult.ScopeStatus == "WithinScope";
+                            param.NablScopeStatus = scopeResult.ScopeStatus;
+                            param.LabScopeSpecParamId = scopeResult.LabScopeSpecParamId;
+                        }
 
-                        if (scopeResult.ScopeStatus != "WithinScope")
-                            allInScope = false;
+                        if (scopeResult.ScopeStatus == "WithinScope")
+                            anyInScope = true;
+                        else if (scopeResult.ScopeStatus == "OutsideScope")
+                            anyOutOfScope = true;
                     }
 
-                    header.IsNabl = allInScope;
+                    // Only parameters configured in Lab Scope Master determine NABL accreditation status;
+                    // parameters not configured in Lab Scope Master ("NotAccredited") are neither In Scope nor Out of Scope.
+                    header.IsNabl = anyInScope && !anyOutOfScope;
                     await _db.SaveChangesAsync();
                 }
                 catch (Exception ex)
