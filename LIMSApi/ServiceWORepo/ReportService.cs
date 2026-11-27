@@ -756,6 +756,22 @@ namespace LIMSApi.ServiceWORepo
             try { seqNo = (int)(test.sequenceNo ?? 1); } catch { }
             string testName = totalSpec > 1 ? $"{baseName} - Specimen {seqNo}" : baseName;
 
+            string? executionExtraJson = null;
+            try { executionExtraJson = (string?)test.executionExtraJson; } catch { }
+
+            string? layoutConfigJson = null;
+            try { layoutConfigJson = (string?)test.layoutSnapshotJson; } catch { }
+
+            var extracted = ExecutionExtraReader.ExtractReportData(executionExtraJson, layoutConfigJson);
+
+            if (!string.IsNullOrEmpty(extracted.TitleSuffix))
+            {
+                var suffix = extracted.TitleSuffix.Trim();
+                if (!suffix.StartsWith("@")) suffix = "@ " + suffix;
+                if (!testName.Contains(suffix))
+                    testName = $"{testName} {suffix}";
+            }
+
             return new ReportTestDto
             {
                 TestResultHeaderId = test.headerId,
@@ -765,6 +781,10 @@ namespace LIMSApi.ServiceWORepo
                 Specification1Name = test.specfication1Name,
                 Specification2Name = test.specfication2Name,
                 Status = test.status,
+                StatementOfConformity = extracted.StatementOfConformity,
+                DecisionRuleText = extracted.DecisionRuleText,
+                Notes = extracted.Notes.Select(n => new ReportTestNoteDto { Label = n.Label, Text = n.Text }).ToList(),
+                Conditions = extracted.Conditions.Select(c => new ReportTestConditionDto { Name = c.Name, Value = c.Value }).ToList(),
                 Parameters = ((IEnumerable<dynamic>)test.parameters)
                     .Select(p => new ReportTestParameterDto
                     {
@@ -794,8 +814,27 @@ namespace LIMSApi.ServiceWORepo
             };
         }
 
+        /// <summary>
+        /// A report is issued only on verified results (ISO 17025 Cl 7.8): the sample must be at TESTING_VERIFIED or later.
+        /// The enum is in workflow order, so "later" is a plain comparison.
+        /// </summary>
+        private async Task<bool> IsSampleVerifiedAsync(long sampleId)
+        {
+            var status = await _db.SampleDetails.Where(s => s.ID == sampleId).Select(s => s.SampleStatus).FirstOrDefaultAsync();
+            return Enum.TryParse<SampleStatus>(status, out var st)
+                && st >= SampleStatus.TESTING_VERIFIED
+                && st != SampleStatus.SAMPLE_CANCELLED;
+        }
+
+        private async Task EnsureSampleVerifiedAsync(long sampleId)
+        {
+            if (!await IsSampleVerifiedAsync(sampleId))
+                throw new InvalidOperationException("The report can be generated only after the test results are verified. Submit the completed tests for verification and get them approved first.");
+        }
+
         public async Task<string> GeneratePdfForSampleAsync(long sampleId)
         {
+            await EnsureSampleVerifiedAsync(sampleId);
             // -------------------------------------------------
             // 1️⃣ Get Report Header for Sample
             // -------------------------------------------------
@@ -1496,8 +1535,15 @@ namespace LIMSApi.ServiceWORepo
             var testHeaders = await _db.TestResultHeaders
                 .Include(h => h.Parameters)
                 .Include(h => h.Images)
+                .Include(h => h.LayoutTemplate)
                 .Include(h => h.LaboratoryTest)
                     .ThenInclude(lt => lt.LabDepartment)
+                .Include(h => h.SpecDimensionalFactor).ThenInclude(df => df!.ParameterUnit)
+                .Include(h => h.SpecHeatTreatment)
+                .Include(h => h.SpecProductCondition1)
+                .Include(h => h.SpecProductCondition2)
+                .Include(h => h.SpecProductSize)
+                .Include(h => h.SpecSpecimenOrientation)
                 .Where(h => h.SampleID == sample.ID)
                 .OrderBy(h => h.LaboratoryTest.Name)
                 .ToListAsync();
@@ -1543,6 +1589,32 @@ namespace LIMSApi.ServiceWORepo
                     ? $"{baseName} - Specimen {header.SequenceNo}"
                     : baseName;
 
+                var layoutJson = !string.IsNullOrEmpty(header.LayoutSnapshotJson)
+                    ? header.LayoutSnapshotJson
+                    : header.LayoutTemplate?.LayoutConfigJson;
+
+                var extracted = ExecutionExtraReader.ExtractReportData(header.ExecutionExtraJson, layoutJson);
+
+                if (!string.IsNullOrEmpty(extracted.TitleSuffix))
+                {
+                    var suffix = extracted.TitleSuffix.Trim();
+                    if (!suffix.StartsWith("@")) suffix = "@ " + suffix;
+                    if (!testName.Contains(suffix))
+                        testName = $"{testName} {suffix}";
+                }
+
+                var conditions = SpecConditionsFormatter.Build(header);
+                if (extracted.Conditions.Any())
+                {
+                    foreach (var c in extracted.Conditions)
+                    {
+                        if (!conditions.Any(existing => string.Equals(existing.Label, c.Name, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            conditions.Add(new ReportDataCondition { Label = c.Name, Value = c.Value });
+                        }
+                    }
+                }
+
                 var section = new ReportDataTestSection
                 {
                     TestResultHeaderId = header.ID,
@@ -1555,6 +1627,10 @@ namespace LIMSApi.ServiceWORepo
                         .FirstOrDefault(m => !string.IsNullOrEmpty(m))
                         ?? header.LaboratoryTest?.Name,
                     DateOfTesting = header.CompletedAt?.ToString("dd-MM-yyyy") ?? "",
+                    Conditions = conditions,
+                    StatementOfConformity = extracted.StatementOfConformity,
+                    DecisionRuleText = extracted.DecisionRuleText,
+                    Notes = extracted.Notes.Select(n => new ReportDataNote { Label = n.Label, Text = n.Text }).ToList(),
                     Parameters = header.Parameters
                         .Where(p => p.IsReportable)
                         .OrderBy(p => p.ID)
@@ -1819,6 +1895,8 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================
         public async Task<string> GenerateEnhancedPdfAsync(long reportHeaderId)
         {
+            var enhancedSampleId = await _db.ReportHeaders.Where(h => h.ID == reportHeaderId).Select(h => h.SampleID).FirstOrDefaultAsync();
+            await EnsureSampleVerifiedAsync(enhancedSampleId);
             // 1. Build report data
             var reportData = await BuildReportDataAsync(reportHeaderId);
 
@@ -1897,6 +1975,12 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================
         public async Task<byte[]> GenerateReportByFormatAsync(long reportHeaderId, Helpers.Enums.ReportFormatType formatType, string? watermark = null)
         {
+            // A preview before verification is allowed, but it is stamped so it cannot pass as an issued report
+            if (string.IsNullOrWhiteSpace(watermark))
+            {
+                var formatSampleId = await _db.ReportHeaders.Where(h => h.ID == reportHeaderId).Select(h => h.SampleID).FirstOrDefaultAsync();
+                if (!await IsSampleVerifiedAsync(formatSampleId)) watermark = "NOT VERIFIED";
+            }
             var reportData = await BuildReportDataAsync(reportHeaderId);
 
             // Filter test sections based on format type

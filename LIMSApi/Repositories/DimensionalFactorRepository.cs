@@ -9,6 +9,11 @@ using Microsoft.EntityFrameworkCore;
 
 namespace LIMSApi.Repositories
 {
+    /// <summary>
+    /// Repository for DimensionalFactorMaster CRUD operations.
+    /// NOTE (NABL Precision Standard): Decimal places and rounding precision are auto-inherited 
+    /// from the bound Parameter Master in Material Specification (not stored on DimensionalFactorMaster directly).
+    /// </summary>
     public class DimensionalFactorRepository : IDimensionalFactorRepository
     {
         private readonly LIMSContext _context;
@@ -42,7 +47,9 @@ namespace LIMSApi.Repositories
                 .Include(x => x.ParameterUnit)
                 .Include(x => x.ParameterUnitEquivalent)
                 .Include(x => x.DefaultTestMethod)
+                .Include(x => x.DefaultEquipmentType)
                 .Include(x => x.ApplicableForms).ThenInclude(af => af.ProductForm)
+                .Include(x => x.ShapeFormulas.Where(sf => sf.IsActive)).ThenInclude(sf => sf.SpecimenType)
                 .FirstOrDefaultAsync(x => x.ID == id && x.IsActive);
         }
 
@@ -54,24 +61,79 @@ namespace LIMSApi.Repositories
 
         public async Task<PagedResponse<object>> GetAllDimensionalFactors(PageFilter filter)
         {
-            var _query = _context.DimensionalFactorMasters
-                .Where(c => c.IsActive)
-                .Include(x => x.ParameterUnit)
-                .Include(x => x.ParameterUnitEquivalent)
-                .Include(x => x.DefaultTestMethod)
-                .Include(x => x.ApplicableForms).ThenInclude(af => af.ProductForm)
-                .AsQueryable()
-                .ApplyFilters(filter.Filter);
+            var baseQuery = from c in _context.DimensionalFactorMasters
+                            where c.IsActive
+                            join empMod in _context.EmployeeMasters on c.ModifiedBy equals empMod.ID into empModJoin
+                            from empMod in empModJoin.DefaultIfEmpty()
+                            join empCre in _context.EmployeeMasters on c.CreatedBy equals empCre.ID into empCreJoin
+                            from empCre in empCreJoin.DefaultIfEmpty()
+                            join pu in _context.ParameterUnitMasters on c.ParameterUnitID equals pu.ID into puJoin
+                            from pu in puJoin.DefaultIfEmpty()
+                            join eq in _context.EquipmentTypeMasters on c.DefaultEquipmentTypeID equals eq.ID into eqJoin
+                            from eq in eqJoin.DefaultIfEmpty()
+                            join tm in _context.TestMethodSpecifications on c.DefaultTestMethodID equals tm.ID into tmJoin
+                            from tm in tmJoin.DefaultIfEmpty()
+                            select new
+                            {
+                                c.ID,
+                                c.Name,
+                                c.Code,
+                                FactorType = c.FactorType ?? "Measured",
+                                c.ParameterUnitID,
+                                Unit = pu != null ? pu.Name : null,
+                                UnitName = pu != null ? pu.Name : null,
+                                ParameterUnit = pu != null ? new { pu.ID, pu.Name } : null,
+                                c.DefaultEquipmentTypeID,
+                                DefaultEquipment = eq != null ? eq.Name : null,
+                                DefaultEquipmentTypeName = eq != null ? eq.Name : null,
+                                DefaultEquipmentType = eq != null ? new { eq.ID, eq.Name } : null,
+                                c.DefaultTestMethodID,
+                                DefaultTestMethodName = tm != null ? tm.Name : null,
+                                DefaultTestMethod = tm != null ? new { tm.ID, tm.Name } : null,
+                                c.Instrument,
+                                c.ToleranceType,
+                                c.IsActive,
+                                c.CreatedBy,
+                                c.CreatedOn,
+                                c.ModifiedBy,
+                                ModifiedOn = c.ModifiedOn ?? c.CreatedOn,
+                                CreatedByName = empCre != null ? empCre.Name : null,
+                                ModifiedByName = empMod != null ? empMod.Name : (empCre != null ? empCre.Name : null)
+                            };
+
+            if (filter.Filter != null)
+            {
+                foreach (var f in filter.Filter)
+                {
+                    if (string.Equals(f.Column, "unit", StringComparison.OrdinalIgnoreCase))
+                        f.Column = "UnitName";
+                    else if (string.Equals(f.Column, "defaultEquipment", StringComparison.OrdinalIgnoreCase))
+                        f.Column = "DefaultEquipmentTypeName";
+                }
+            }
+
+            var _query = baseQuery.AsQueryable().ApplyFilters(filter.Filter);
 
             if (!string.IsNullOrWhiteSpace(filter.searchTerm))
             {
                 var search = filter.searchTerm.Trim();
-                _query = _query.Where(x => (x.Name != null && x.Name.Contains(search)) || (x.Code != null && x.Code.Contains(search)));
+                _query = _query.Where(x => (x.Name != null && x.Name.Contains(search)) ||
+                (x.Code != null && x.Code.Contains(search)) ||
+                (x.UnitName != null && x.UnitName.Contains(search)) ||
+                (x.DefaultTestMethodName != null && x.DefaultTestMethodName.Contains(search)) ||
+                (x.Instrument != null && x.Instrument.Contains(search)) ||
+                (x.ToleranceType != null && x.ToleranceType.Contains(search)));
             }
 
-            if (filter.SortByColumn != null)
+            if (!string.IsNullOrWhiteSpace(filter.SortByColumn))
             {
-                _query = _query.OrderBy($"{filter.SortByColumn} {(filter.SortOrder == "asc" ? "ascending" : "descending")}");
+                var sortCol = filter.SortByColumn.Trim();
+                if (string.Equals(sortCol, "unit", StringComparison.OrdinalIgnoreCase))
+                    sortCol = "UnitName";
+                else if (string.Equals(sortCol, "defaultEquipment", StringComparison.OrdinalIgnoreCase))
+                    sortCol = "DefaultEquipmentTypeName";
+
+                _query = _query.OrderBy($"{sortCol} {(filter.SortOrder == "asc" ? "ascending" : "descending")}");
             }
 
             return await _query.Cast<object>().ToPagedAsync(filter);

@@ -6,6 +6,7 @@ using LIMSApi.Helpers.StatusFlow;
 using LIMSApi.Models;
 using LIMSApi.Services;
 using LIMSApi.Services.Interface;
+using LIMSApi.Repositories.Interface;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using MimeKit;
@@ -25,8 +26,9 @@ namespace LIMSApi.ServiceWORepo
         private readonly ILogger<TestResultService> _logger;
         private readonly INablScopeValidationService _nablScopeService;
         private readonly IReportAutoGenerationService _reportAutoGenService;
+        private readonly ITestLayoutTemplateRepository _layoutRepo;
 
-        public TestResultService(LIMSContext db, FormulaEvaluator formulaEvaluator, IFileUploadService fileUploadService, IWorkflowService workflowService, ISampleStatusService sampleStatusService, Services.Interface.IPriceCalculationService priceCalculationService, ILogger<TestResultService> logger, INablScopeValidationService nablScopeService, IReportAutoGenerationService reportAutoGenService)
+        public TestResultService(LIMSContext db, FormulaEvaluator formulaEvaluator, IFileUploadService fileUploadService, IWorkflowService workflowService, ISampleStatusService sampleStatusService, Services.Interface.IPriceCalculationService priceCalculationService, ILogger<TestResultService> logger, INablScopeValidationService nablScopeService, IReportAutoGenerationService reportAutoGenService, ITestLayoutTemplateRepository layoutRepo)
         {
             _db = db;
             _formulaEvaluator = formulaEvaluator;
@@ -38,6 +40,7 @@ namespace LIMSApi.ServiceWORepo
             _logger = logger;
             _nablScopeService = nablScopeService;
             _reportAutoGenService = reportAutoGenService;
+            _layoutRepo = layoutRepo;
         }
 
 
@@ -170,6 +173,7 @@ namespace LIMSApi.ServiceWORepo
 
                 // True only when the lab technician can actively perform / update test results
                 CanPerformTesting = x.SampleStatus == SampleStatus.REQUEST_APPROVED.ToString()
+                    || x.SampleStatus == "UNDER_TESTING"
                     || x.SampleStatus == SampleStatus.TESTING_IN_PROGRESS.ToString()
                     || x.SampleStatus == SampleStatus.TESTING_VERIFICATION_REJECTED.ToString()
             }).ToList<object>();
@@ -181,16 +185,18 @@ namespace LIMSApi.ServiceWORepo
                 filter.PageSize
             );
         }
-        public async Task SaveTestResult(TestResultSaveDto dto)
+        public async Task<List<SavedTestResultGroupDto>> SaveTestResult(TestResultSaveDto dto)
         {
             if (dto == null)
                 throw new ArgumentException("Payload cannot be blank.");
 
+            // One entry per saved test (general tests first, then chemical), each with the row IDs in payload order
+            var saved = new List<SavedTestResultGroupDto>();
             await using var trx = await _db.Database.BeginTransactionAsync();
             try
             {
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests);
-                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.GeneralTests, isChemical: false, saved);
+                await SaveGroup(dto.SampleId, dto.PlanId, dto.ChemicalTests, isChemical: true, saved);
 
                 await _db.SaveChangesAsync();
 
@@ -199,6 +205,7 @@ namespace LIMSApi.ServiceWORepo
                 await PersistNablScopeResults(dto.ChemicalTests);
 
                 await trx.CommitAsync();
+                return saved;
             }
             catch (Exception ex)
             {
@@ -232,22 +239,30 @@ namespace LIMSApi.ServiceWORepo
 
                     if (header == null) continue;
 
-                    bool allInScope = true;
+                    bool anyInScope = false;
+                    bool anyOutOfScope = false;
 
                     foreach (var scopeResult in scopeResults)
                     {
-                        var param = header.Parameters.FirstOrDefault(p => p.ParameterID == scopeResult.ParameterId);
-                        if (param == null) continue;
+                        var matchingParams = header.Parameters.Where(p => p.ParameterID == scopeResult.ParameterId).ToList();
+                        if (matchingParams.Count == 0) continue;
 
-                        param.IsWithinNablScope = scopeResult.ScopeStatus == "WithinScope";
-                        param.NablScopeStatus = scopeResult.ScopeStatus;
-                        param.LabScopeSpecParamId = scopeResult.LabScopeSpecParamId;
+                        foreach (var param in matchingParams)
+                        {
+                            param.IsWithinNablScope = scopeResult.ScopeStatus == "WithinScope";
+                            param.NablScopeStatus = scopeResult.ScopeStatus;
+                            param.LabScopeSpecParamId = scopeResult.LabScopeSpecParamId;
+                        }
 
-                        if (scopeResult.ScopeStatus != "WithinScope")
-                            allInScope = false;
+                        if (scopeResult.ScopeStatus == "WithinScope")
+                            anyInScope = true;
+                        else if (scopeResult.ScopeStatus == "OutsideScope")
+                            anyOutOfScope = true;
                     }
 
-                    header.IsNabl = allInScope;
+                    // Only parameters configured in Lab Scope Master determine NABL accreditation status;
+                    // parameters not configured in Lab Scope Master ("NotAccredited") are neither In Scope nor Out of Scope.
+                    header.IsNabl = anyInScope && !anyOutOfScope;
                     await _db.SaveChangesAsync();
                 }
                 catch (Exception ex)
@@ -256,7 +271,7 @@ namespace LIMSApi.ServiceWORepo
                 }
             }
         }
-        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups)
+        private async Task SaveGroup(long sampleId, long planId, List<TestResultGroupDto> groups, bool isChemical, List<SavedTestResultGroupDto>? saved = null)
         {
             if (groups == null) return;
 
@@ -276,15 +291,18 @@ namespace LIMSApi.ServiceWORepo
                     var blockedStatuses = new[] { "Verified", "PendingVerification" };
                     if (blockedStatuses.Contains(header.Status))
                         throw new InvalidOperationException($"Cannot save results — test is in '{header.Status}' status. Reject verification first to make changes.");
+
+                    header.ModifiedBy = loggedInUser.EmployeeID;
+                    header.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
-                    var rootLabId = await ResolveRootLaboratoryTestIdAsync(g.LaboratoryTestId);
+                    var (rootLabId, testId) = await ResolveSaveGroupTestIdsAsync(g, isChemical);
                     header = new TestResultHeader
                     {
                         SampleID = sampleId,
                         LaboratoryTestID = rootLabId,
-                        TestID = g.LaboratoryTestId,
+                        TestID = testId,
                         TestPlanID = planId,
                         Status = "In-Progress",
                         CreatedBy = loggedInUser.EmployeeID,
@@ -322,14 +340,8 @@ namespace LIMSApi.ServiceWORepo
                 }
                 else if (!header.LayoutTemplateId.HasValue || header.LayoutTemplateId <= 0)
                 {
-                    var resolvedLayout = await _db.TestLayoutTemplates
-                        .AsNoTracking()
-                        .Where(x => x.IsActive && x.CompanyCode == loggedInUser.CompanyCode
-                                 && (x.LaboratoryTestID == header.LaboratoryTestID || x.IsGlobalDefault || x.IsDefault))
-                        .OrderByDescending(x => x.LaboratoryTestID == header.LaboratoryTestID)
-                        .ThenByDescending(x => x.IsGlobalDefault)
-                        .ThenByDescending(x => x.ID)
-                        .FirstOrDefaultAsync();
+                    // Same cascade as the result screen (Published only; Global only if IsGlobalDefault)
+                    var resolvedLayout = await _layoutRepo.GetLayoutByTestHierarchy(header.LaboratoryTestID, null, null, null);
 
                     if (resolvedLayout != null)
                     {
@@ -338,6 +350,19 @@ namespace LIMSApi.ServiceWORepo
                         header.LayoutSnapshotJson = resolvedLayout.LayoutConfigJson;
                     }
                 }
+
+                // Specification conditions (left rail): always overwrite so a cleared selection is cleared
+                header.SpecDimensionalFactorID = g.SpecDimensionalFactorID;
+                header.SpecDimLowerSymbol = g.SpecDimLowerSymbol;
+                header.SpecDimLowerValue = g.SpecDimLowerValue;
+                header.SpecDimUpperSymbol = g.SpecDimUpperSymbol;
+                header.SpecDimUpperValue = g.SpecDimUpperValue;
+                header.SpecHeatTreatmentID = g.SpecHeatTreatmentID;
+                header.SpecProductConditionID1 = g.SpecProductConditionID1;
+                header.SpecProductConditionID2 = g.SpecProductConditionID2;
+                header.SpecProductSizeMasterID = g.SpecProductSizeMasterID;
+                header.SpecTestCondition = g.SpecTestCondition;
+                header.SpecSpecimenOrientationID = g.SpecSpecimenOrientationID;
 
                 if (!string.IsNullOrEmpty(g.ExecutionExtraJson))
                 {
@@ -360,31 +385,64 @@ namespace LIMSApi.ServiceWORepo
                     header.RetestReasonCode = g.RetestReasonCode;
                 }
 
-                // Save parameter values
+                // Save parameter values.
+                // Rows with a known ID are updated. When a row arrives with ID 0 (e.g. newly expanded
+                // specimen row on screen), first match an unclaimed existing row for the same
+                // (ParameterID, SpecimenIndex) so duplicate specimen rows with null values are never orphaned.
+                var savedRows = new List<TestResultParameter>();
+                var textResultIds = await LoadTextResultParameterIdsAsync(g.Parameters.Select(x => x.ParameterID));
                 foreach (var p in g.Parameters)
                 {
-                    TestResultParameter param;
-
-                    if (p.Id > 0)
+                    var targetSpecIdx = p.SpecimenIndex.HasValue ? Math.Max(0, p.SpecimenIndex.Value) : 0;
+                    TestResultParameter? param = p.Id > 0
+                        ? header.Parameters.FirstOrDefault(x => x.ID == p.Id)
+                        : null;
+                    if (param == null)
                     {
-                        param = header.Parameters.FirstOrDefault(x => x.ID == p.Id);
-                        if (param == null) continue;
+                        if (p.ParameterID > 0)
+                        {
+                            param = header.Parameters.FirstOrDefault(x =>
+                                !savedRows.Contains(x) &&
+                                x.ParameterID == p.ParameterID &&
+                                (x.SpecimenIndex ?? 0) == targetSpecIdx);
+                        }
+                        else if (!string.IsNullOrWhiteSpace(p.ParameterName))
+                        {
+                            param = header.Parameters.FirstOrDefault(x =>
+                                !savedRows.Contains(x) &&
+                                x.ParameterID == 0 &&
+                                string.Equals(x.ParameterName?.Trim(), p.ParameterName.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                                (x.SpecimenIndex ?? 0) == targetSpecIdx);
+                        }
                     }
-                    else
+                    bool isExistingRow = param != null;
+
+                    if (param == null)
                     {
                         param = new TestResultParameter
                         {
                             TestResultHeader = header,
-                            ParameterID = p.ParameterID
+                            ParameterID = p.ParameterID,
+                            // a row added on the screen is an extra parameter, not part of the planned set
+                            IsAdditional = p.IsAdditional ?? false
                         };
                         header.Parameters.Add(param);
                     }
+                    savedRows.Add(param);
 
                     param.ParameterName = p.ParameterName;
                     param.Unit = p.Unit ?? string.Empty;
                     param.Remarks = p.Remarks;
                     param.MinValue = p.MinValue;
                     param.MaxValue = p.MaxValue;
+                    if (p.SpecFieldsSent == true)
+                    {
+                        // keep what the screen applied: the line, its limits and its wording (NABL traceability)
+                        param.SpecificationLineID = p.SpecificationLineID;
+                        param.SpecMinValue = p.SpecMinValue;
+                        param.SpecMaxValue = p.SpecMaxValue;
+                        param.AcceptanceCriteria = string.IsNullOrWhiteSpace(p.AcceptanceCriteria) ? null : p.AcceptanceCriteria;
+                    }
                     param.IsBillable = p.IsBillable ?? true;
                     param.IsReportable = p.IsReportable ?? true;
                     param.ReportableOverrideReason = p.ReportableOverrideReason;
@@ -398,17 +456,30 @@ namespace LIMSApi.ServiceWORepo
                     param.ConvertedValue = p.ConvertedValue;
                     param.SelectedUnit = p.SelectedUnit;
                     param.TestMethodUsed = p.TestMethodUsed;
+                    if (p.SpecimenIndex.HasValue)
+                    {
+                        param.SpecimenIndex = Math.Max(0, p.SpecimenIndex.Value);
+                    }
 
                     // Audit parameter value change
                     var newVal = p.Value.HasValue ? Convert.ToDecimal(p.Value) : (decimal?)null;
-                    if (p.Id > 0 && param.Value != newVal)
+                    if (isExistingRow && param.Value != newVal)
                     {
                         await LogAuditInternalAsync(header.ID, "TestResultParameter", param.ID, "Value", param.Value?.ToString(), newVal?.ToString(), p.Remarks);
                     }
 
                     // CRITICAL #3: Allow value==0 (valid for chemical trace elements)
                     // Only block null values for completed tests, not zero
-                    if (header.Status == "Completed" && p.Value == null)
+                    var lowerParamName = (param.ParameterName ?? p.ParameterName ?? string.Empty).Trim().ToLowerInvariant();
+                    bool isTextParam = (param.ParameterType != null && (param.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || param.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
+                        || textResultIds.Contains(param.ParameterID)
+                        || param.ParameterID == 0
+                        || lowerParamName.Contains("specimen type")
+                        || lowerParamName.Contains("type of specimen")
+                        || lowerParamName.Contains("specimen size")
+                        || lowerParamName.Contains("size of specimen")
+                        || lowerParamName.Contains("location of fracture");
+                    if (header.Status == "Completed" && (isTextParam ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(param.ResultStatus)) : p.Value == null))
                         throw new InvalidOperationException($"Parameter '{p.ParameterName}' must have a value after test completion.");
 
                     param.Value = newVal;
@@ -420,27 +491,66 @@ namespace LIMSApi.ServiceWORepo
                     }
                 }
 
+                // Rows the user removed on the screen (specimen count lowered / row removed).
+                // Empty rows are deleted; a row with a value or remarks only when the user confirmed it (DiscardedParameterIds, old value audited); a row with readings never.
+                if (g.RemovedParameterIds != null && g.RemovedParameterIds.Count > 0 && header.ID > 0)
+                {
+                    var sentIds = g.Parameters.Where(x => x.Id > 0).Select(x => x.Id).ToHashSet();
+                    var toRemove = header.Parameters
+                        .Where(x => x.ID > 0 && g.RemovedParameterIds.Contains(x.ID) && !sentIds.Contains(x.ID))
+                        .ToList();
+                    if (toRemove.Count > 0)
+                    {
+                        var removeIds = toRemove.Select(x => x.ID).ToList();
+                        var idsWithReadings = await _db.TestResultReadings
+                            .Where(r => r.TestResultParameterID.HasValue && removeIds.Contains(r.TestResultParameterID.Value))
+                            .Select(r => r.TestResultParameterID!.Value)
+                            .Distinct()
+                            .ToListAsync();
+                        foreach (var row in toRemove)
+                        {
+                            var discarded = g.DiscardedParameterIds != null && g.DiscardedParameterIds.Contains(row.ID);
+                            if (idsWithReadings.Contains(row.ID) || (!discarded && (row.Value != null || !string.IsNullOrWhiteSpace(row.Remarks))))
+                                throw new InvalidOperationException($"'{row.ParameterName}' has a recorded value and cannot be removed. Clear the value first.");
+                        }
+                        foreach (var row in toRemove)
+                        {
+                            var held = row.Value != null ? $"{row.ParameterName} = {row.Value}" : (!string.IsNullOrWhiteSpace(row.Remarks) ? $"{row.ParameterName}: {row.Remarks}" : row.ParameterName);
+                            await LogAuditInternalAsync(header.ID, "TestResultParameter", row.ID, "Removed", held, null, $"Specimen {(row.SpecimenIndex ?? 0) + 1} row removed on result entry");
+                            header.Parameters.Remove(row);
+                            _db.TestResultParameters.Remove(row);
+                        }
+                    }
+                }
+
                 // HIGH #12: Flush changes before recalculation so it sees latest values
                 await _db.SaveChangesAsync();
 
+                // New rows have their IDs now; report them in payload order
+                saved?.Add(new SavedTestResultGroupDto
+                {
+                    HeaderId = header.ID,
+                    ParameterIds = savedRows.Select(r => r.ID).ToList()
+                });
+
                 // Synchronize hybrid child collections
-                if (g.Readings != null && g.Readings.Any())
+                if (g.Readings != null)
                 {
                     await SyncReadingsAsync(header.ID, g.Readings);
                 }
-                if (g.Locations != null && g.Locations.Any())
+                if (g.Locations != null)
                 {
                     await SyncLocationsAsync(header.ID, g.Locations);
                 }
-                if (g.TraversePoints != null && g.TraversePoints.Any())
+                if (g.TraversePoints != null)
                 {
                     await SyncTraversePointsAsync(header.ID, g.TraversePoints);
                 }
-                if (g.Checklist != null && g.Checklist.Any())
+                if (g.Checklist != null)
                 {
                     await SyncChecklistItemsAsync(header.ID, g.Checklist);
                 }
-                if (g.Observations != null && g.Observations.Any())
+                if (g.Observations != null)
                 {
                     await SyncObservationsAsync(header.ID, g.Observations);
                 }
@@ -912,17 +1022,18 @@ namespace LIMSApi.ServiceWORepo
                     foreach (var method in gt.Methods)
                     {
                         var labTestId = method.LaboratoryTestID;
-                        var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(labTestId);
+                        var rootLabTestId = await ResolveRootFromGeneralMethodAsync(labTestId);
 
-                        // Fetch ALL headers for this method (supports Qty > 1)
+                        // Fetch ALL headers for this method (supports Qty > 1). Older headers may carry the sub-group id
+                        // as LaboratoryTestID; the TestID check keeps another test with the same number out.
                         var headers = await _db.TestResultHeaders
                             .Include(h => h.Parameters)
                             .Include(i => i.Images)
                             .Where(h =>
                                 h.SampleID == sampleId &&
                                 h.TestPlanID == plan.ID &&
-                                ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == labTestId)) ||
-                                 (h.LaboratoryTestID == labTestId)))
+                                (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == labTestId) &&
+                                (h.TestID == null || h.TestID == labTestId))
                             .OrderBy(h => h.SequenceNo)
                             .ToListAsync();
 
@@ -937,25 +1048,49 @@ namespace LIMSApi.ServiceWORepo
                             }
                         }
 
-                        // On-demand: create missing specimen headers
-                        if (headers.Count < quantity)
+                        // Collapse legacy unentered duplicate headers into the single canonical header (L8.1: 1 Planned Test Row = 1 TestResultHeader)
+                        if (headers.Count > 1)
+                        {
+                            var duplicatePending = headers.Skip(1)
+                                .Where(h => (h.Status == "Pending" || h.Status == "Under Testing")
+                                         && h.Parameters.All(p => p.Value == null && string.IsNullOrEmpty(p.Remarks))
+                                         && !h.Images.Any())
+                                .ToList();
+                            if (duplicatePending.Any())
+                            {
+                                foreach (var dup in duplicatePending)
+                                {
+                                    if (dup.Parameters.Any())
+                                        _db.TestResultParameters.RemoveRange(dup.Parameters);
+                                    _db.TestResultHeaders.Remove(dup);
+                                    headers.Remove(dup);
+                                }
+                                await _db.SaveChangesAsync();
+                            }
+                        }
+
+                        // On-demand: create 1 TestResultHeader per planned method row and clone specimen parameters 0..quantity-1
+                        if (!headers.Any())
                         {
                             var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
-                            var maxSeq = headers.Any() ? headers.Max(h => h.SequenceNo) : 0;
+                            var maxSeq = await _db.TestResultHeaders
+                                .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == plan.ID)
+                                .Select(h => (int?)h.SequenceNo)
+                                .MaxAsync() ?? 0;
 
-                            for (int i = headers.Count; i < quantity; i++)
+                            var newHeader = new TestResultHeader
                             {
-                                var newHeader = new TestResultHeader
-                                {
-                                    SampleID = sampleId,
-                                    LaboratoryTestID = rootLabTestId,
-                                    TestID = labTestId,
-                                    TestPlanID = plan.ID,
-                                    SequenceNo = maxSeq + (i - headers.Count) + 1,
-                                    CreatedBy = loggedInUser.EmployeeID,
-                                    CreatedOn = DateTime.UtcNow,
-                                    Status = "Pending"
-                                };
+                                SampleID = sampleId,
+                                LaboratoryTestID = rootLabTestId,
+                                TestID = labTestId,
+                                TestPlanID = plan.ID,
+                                SequenceNo = maxSeq + 1,
+                                CreatedBy = loggedInUser.EmployeeID,
+                                CreatedOn = DateTime.UtcNow,
+                                Status = "Pending"
+                            };
+                            for (int s = 0; s < quantity; s++)
+                            {
                                 foreach (var p in parameters)
                                 {
                                     newHeader.Parameters.Add(new TestResultParameter
@@ -965,6 +1100,7 @@ namespace LIMSApi.ServiceWORepo
                                         Unit = p.Unit ?? string.Empty,
                                         Value = null,
                                         Formula = p.Formula,
+                                        FormulaExpression = p.Formula,
                                         IsCalculated = p.IsCalculated,
                                         IsAdditional = false,
                                         MinValue = p.MinValue,
@@ -974,11 +1110,14 @@ namespace LIMSApi.ServiceWORepo
                                         AcceptanceCriteria = p.AcceptanceCriteria,
                                         SpecificationLineID = p.SpecificationLineID,
                                         ParameterType = p.ParameterType,
+                                        DecimalPrecision = p.DecimalPrecision,
+                                        IsReportable = p.IsReportable,
+                                        SpecimenIndex = s
                                     });
                                 }
-                                _db.TestResultHeaders.Add(newHeader);
-                                headers.Add(newHeader);
                             }
+                            _db.TestResultHeaders.Add(newHeader);
+                            headers.Add(newHeader);
                             await _db.SaveChangesAsync();
                         }
 
@@ -1008,28 +1147,75 @@ namespace LIMSApi.ServiceWORepo
                             if (needsRepopulation)
                             {
                                 var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
-                                foreach (var p in parameters)
+                                for (int s = 0; s < quantity; s++)
                                 {
-                                    header.Parameters.Add(new TestResultParameter
+                                    foreach (var p in parameters)
                                     {
-                                        ParameterID = p.ParameterID,
-                                        ParameterName = p.ParameterName,
-                                        Unit = p.Unit ?? string.Empty,
-                                        Value = null,
-                                        Formula = p.Formula,
-                                        IsCalculated = p.IsCalculated,
-                                        IsAdditional = false,
-                                        MinValue = p.MinValue,
-                                        MaxValue = p.MaxValue,
-                                        SpecMinValue = p.SpecMinValue,
-                                        SpecMaxValue = p.SpecMaxValue,
-                                        AcceptanceCriteria = p.AcceptanceCriteria,
-                                        SpecificationLineID = p.SpecificationLineID,
-                                        ParameterType = p.ParameterType,
-                                        IsReportable = p.IsReportable
-                                    });
+                                        header.Parameters.Add(new TestResultParameter
+                                        {
+                                            ParameterID = p.ParameterID,
+                                            ParameterName = p.ParameterName,
+                                            Unit = p.Unit ?? string.Empty,
+                                            Value = null,
+                                            Formula = p.Formula,
+                                            FormulaExpression = p.Formula,
+                                            IsCalculated = p.IsCalculated,
+                                            IsAdditional = false,
+                                            MinValue = p.MinValue,
+                                            MaxValue = p.MaxValue,
+                                            SpecMinValue = p.SpecMinValue,
+                                            SpecMaxValue = p.SpecMaxValue,
+                                            AcceptanceCriteria = p.AcceptanceCriteria,
+                                            SpecificationLineID = p.SpecificationLineID,
+                                            ParameterType = p.ParameterType,
+                                            DecimalPrecision = p.DecimalPrecision,
+                                            IsReportable = p.IsReportable,
+                                            SpecimenIndex = s
+                                        });
+                                    }
                                 }
                                 anyParamsAdded = true;
+                            }
+                            else if (headers.Count == 1 && quantity > 1 && header.Parameters.Any())
+                            {
+                                foreach (var existingParam in header.Parameters.Where(p => p.SpecimenIndex == null))
+                                {
+                                    existingParam.SpecimenIndex = 0;
+                                    anyParamsAdded = true;
+                                }
+                                var currentMaxSpec = header.Parameters.Max(p => p.SpecimenIndex ?? 0) + 1;
+                                if (quantity > currentMaxSpec && (header.Status == "Pending" || header.Status == "Under Testing"))
+                                {
+                                    var parameters = await BuildMechanicalParametersAsync(labTestId, specIds, new List<string>());
+                                    for (int s = currentMaxSpec; s < quantity; s++)
+                                    {
+                                        foreach (var p in parameters)
+                                        {
+                                            header.Parameters.Add(new TestResultParameter
+                                            {
+                                                ParameterID = p.ParameterID,
+                                                ParameterName = p.ParameterName,
+                                                Unit = p.Unit ?? string.Empty,
+                                                Value = null,
+                                                Formula = p.Formula,
+                                                FormulaExpression = p.Formula,
+                                                IsCalculated = p.IsCalculated,
+                                                IsAdditional = false,
+                                                MinValue = p.MinValue,
+                                                MaxValue = p.MaxValue,
+                                                SpecMinValue = p.SpecMinValue,
+                                                SpecMaxValue = p.SpecMaxValue,
+                                                AcceptanceCriteria = p.AcceptanceCriteria,
+                                                SpecificationLineID = p.SpecificationLineID,
+                                                ParameterType = p.ParameterType,
+                                                DecimalPrecision = p.DecimalPrecision,
+                                                IsReportable = p.IsReportable,
+                                                SpecimenIndex = s
+                                            });
+                                        }
+                                    }
+                                    anyParamsAdded = true;
+                                }
                             }
                         }
                         if (anyParamsAdded)
@@ -1060,7 +1246,7 @@ namespace LIMSApi.ServiceWORepo
                         {
                             header.CertificateNo = inward?.CaseNo;
                             var paramDtos = new List<object>();
-                            foreach (var p in header.Parameters)
+                            foreach (var p in header.Parameters.OrderBy(x => x.ID))
                             {
                                 var pm = await GetOrFetchParamMaster(p.ParameterID);
                                 var isCalc = p.IsCalculated || (pm != null && pm.IsCalculated) || !string.IsNullOrWhiteSpace(p.Formula) || !string.IsNullOrWhiteSpace(pm?.Formula);
@@ -1086,10 +1272,12 @@ namespace LIMSApi.ServiceWORepo
                                     formulaDisplay = formulaDisplay,
                                     isCalculated = isCalc,
                                     p.SpecificationLineID,
+                                    p.IsAdditional,
                                     isBillable = p.IsBillable,
                                     isReportable = p.IsReportable,
                                     reportableOverrideReason = p.ReportableOverrideReason,
                                     formulaVersion = p.FormulaVersion,
+                                    specimenIndex = p.SpecimenIndex,
                                     isWithinLimit = p.IsWithinLimit,
                                     resultStatus = p.ResultStatus,
                                     isStandalone = p.IsStandalone,
@@ -1101,7 +1289,11 @@ namespace LIMSApi.ServiceWORepo
                                     convertedValue = p.ConvertedValue,
                                     selectedUnit = p.SelectedUnit,
                                     inputType = inputType,
-                                    dropdownOptions = dropdownOpts
+                                    dropdownOptions = dropdownOpts,
+                                    expandedUncertainty = p.ExpandedUncertainty,
+                                    coverageFactor = p.CoverageFactor,
+                                    isWithinNablScope = p.IsWithinNablScope,
+                                    nablScopeStatus = p.NablScopeStatus
                                 });
                             }
 
@@ -1113,6 +1305,10 @@ namespace LIMSApi.ServiceWORepo
                                 generalTestId = gt.ID,
                                 testMethodId = method.ID,
                                 laboratoryTestId = rootLabTestId,
+                                // What the specification condition lookup matches on: spec lines hold the plan's own
+                                // test node (sub-group) and the method specification id, not the root test or the plan row id
+                                conditionLabTestId = labTestId,
+                                conditionMethodId = (await ResolveMethodStandardAsync(null, method.StandardID)).tmsId ?? (method.StandardID > 0 ? method.StandardID : (long?)null),
                                 subGroupId = (rootLabTestId != labTestId ? labTestId : gt.LaboratoryTestSubGroupID),
                                 laboratoryTestSubGroupID = (rootLabTestId != labTestId ? labTestId : gt.LaboratoryTestSubGroupID),
                                 leafNode = labTestName,
@@ -1137,7 +1333,7 @@ namespace LIMSApi.ServiceWORepo
                                 isOverallPass = header.IsOverallPass,
                                 discipline = "Mechanical",
                                 analysisTechnique = labTestName,
-                                testPurpose = header.TestPurpose ?? "Material Qualification",
+                                testPurpose = header.TestPurpose ?? "",
                                 remarks = header.Remarks ?? "",
                                 reportFormatId = resolvedReportFormatId,
                                 reportFormatName = resolvedReportFormatName,
@@ -1155,6 +1351,19 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                pricingDimensionValue = header.PricingDimensionValue,
+                                selectedPricingType = header.SelectedPricingType,
+                                specDimensionalFactorID = header.SpecDimensionalFactorID,
+                                specDimLowerSymbol = header.SpecDimLowerSymbol,
+                                specDimLowerValue = header.SpecDimLowerValue,
+                                specDimUpperSymbol = header.SpecDimUpperSymbol,
+                                specDimUpperValue = header.SpecDimUpperValue,
+                                specHeatTreatmentID = header.SpecHeatTreatmentID,
+                                specProductConditionID1 = header.SpecProductConditionID1,
+                                specProductConditionID2 = header.SpecProductConditionID2,
+                                specProductSizeMasterID = header.SpecProductSizeMasterID,
+                                specTestCondition = header.SpecTestCondition,
+                                specSpecimenOrientationID = header.SpecSpecimenOrientationID,
                                 retestOfHeaderId = header.RetestOfHeaderId,
                                 retestReasonCode = header.RetestReasonCode,
                                 readings = hybridGen.readings,
@@ -1228,7 +1437,7 @@ namespace LIMSApi.ServiceWORepo
                             var ctStandardName = await GetChemMethodCaptionAsync(ct);
 
                             var chemParamDtos = new List<object>();
-                            foreach (var p in header.Parameters)
+                            foreach (var p in header.Parameters.OrderBy(x => x.ID))
                             {
                                 var pm = await GetOrFetchParamMaster(p.ParameterID);
                                 var isCalc = p.IsCalculated || (pm != null && pm.IsCalculated) || !string.IsNullOrWhiteSpace(p.Formula) || !string.IsNullOrWhiteSpace(pm?.Formula);
@@ -1259,6 +1468,7 @@ namespace LIMSApi.ServiceWORepo
                                     isReportable = p.IsReportable,
                                     reportableOverrideReason = p.ReportableOverrideReason,
                                     formulaVersion = p.FormulaVersion,
+                                    specimenIndex = p.SpecimenIndex,
                                     isWithinLimit = p.IsWithinLimit,
                                     resultStatus = p.ResultStatus,
                                     parameterType = p.ParameterType ?? pm?.ParameterType ?? "",
@@ -1268,7 +1478,11 @@ namespace LIMSApi.ServiceWORepo
                                     convertedValue = p.ConvertedValue,
                                     selectedUnit = p.SelectedUnit,
                                     inputType = inputType,
-                                    dropdownOptions = dropdownOpts
+                                    dropdownOptions = dropdownOpts,
+                                    expandedUncertainty = p.ExpandedUncertainty,
+                                    coverageFactor = p.CoverageFactor,
+                                    isWithinNablScope = p.IsWithinNablScope,
+                                    nablScopeStatus = p.NablScopeStatus
                                 });
                             }
 
@@ -1293,6 +1507,8 @@ namespace LIMSApi.ServiceWORepo
                                 plannedQuantity = 1,
                                 quantity = 1,
                                 testMethodId = (long?)(ct.Methods?.FirstOrDefault(m => !m.Cancel)?.TestMethodSpecificationID ?? ct.Methods?.FirstOrDefault()?.TestMethodSpecificationID),
+                                conditionLabTestId = labTestId,
+                                conditionMethodId = (long?)(ct.Methods?.FirstOrDefault(m => !m.Cancel)?.TestMethodSpecificationID ?? ct.Methods?.FirstOrDefault()?.TestMethodSpecificationID),
                                 standard = (long?)(ct.Methods?.FirstOrDefault(m => !m.Cancel)?.TestMethodSpecificationID ?? ct.Methods?.FirstOrDefault()?.TestMethodSpecificationID),
                                 standardName = ctStandardName,
                                 specification1 = ct.Specification1,
@@ -1306,7 +1522,7 @@ namespace LIMSApi.ServiceWORepo
                                 isOverallPass = header.IsOverallPass,
                                 discipline = "Chemical",
                                 analysisTechnique = ct.TestTypes?.FirstOrDefault(tt => tt.IsSelected)?.Name ?? "OES (Optical Emission Spectroscopy)",
-                                testPurpose = header.TestPurpose ?? "Material Qualification",
+                                testPurpose = header.TestPurpose ?? "",
                                 remarks = header.Remarks ?? "",
                                 reportFormatId = resolvedReportFormatId,
                                 reportFormatName = resolvedReportFormatName,
@@ -1324,6 +1540,19 @@ namespace LIMSApi.ServiceWORepo
                                 layoutVersion = header.LayoutVersion,
                                 layoutSnapshotJson = header.LayoutSnapshotJson,
                                 executionExtraJson = header.ExecutionExtraJson,
+                                pricingDimensionValue = header.PricingDimensionValue,
+                                selectedPricingType = header.SelectedPricingType,
+                                specDimensionalFactorID = header.SpecDimensionalFactorID,
+                                specDimLowerSymbol = header.SpecDimLowerSymbol,
+                                specDimLowerValue = header.SpecDimLowerValue,
+                                specDimUpperSymbol = header.SpecDimUpperSymbol,
+                                specDimUpperValue = header.SpecDimUpperValue,
+                                specHeatTreatmentID = header.SpecHeatTreatmentID,
+                                specProductConditionID1 = header.SpecProductConditionID1,
+                                specProductConditionID2 = header.SpecProductConditionID2,
+                                specProductSizeMasterID = header.SpecProductSizeMasterID,
+                                specTestCondition = header.SpecTestCondition,
+                                specSpecimenOrientationID = header.SpecSpecimenOrientationID,
                                 retestOfHeaderId = header.RetestOfHeaderId,
                                 retestReasonCode = header.RetestReasonCode,
                                 readings = hybridChem.readings,
@@ -1368,6 +1597,7 @@ namespace LIMSApi.ServiceWORepo
                     caseNo = inward?.CaseNo,
                     customerID = inward?.CustomerID,
                     customerName = inward?.Customer?.Name,
+                    customerAddress = inward?.Customer?.Address,
                     poNo = inward?.PurchaseOrder?.PONumber,
                     receivedOn = inward?.CollectionTime,
                     statementOfConformity = inward?.StatementOfConformity,
@@ -1400,6 +1630,11 @@ namespace LIMSApi.ServiceWORepo
                     specimenOrientation = sample.SpecimenOrientation?.Name,
                     productForm = sample.ProductForm?.Name,
                     heatTreatment = sample.ProductCondition?.LinkedHeatTreatment?.Name,
+                    // grade picked on the result screen (assign-grade); the screen reloads limits from it
+                    assignedGradeID = sample.AssignedGradeID,
+                    specificationGradeName = sample.AssignedGradeID.HasValue
+                        ? await _db.SpecificationGrades.AsNoTracking().Where(g => g.ID == sample.AssignedGradeID.Value).Select(g => g.Grade).FirstOrDefaultAsync()
+                        : null,
                     remarks = sample.Remarks,
                     quantity = sample.Quantity,
                     thickness = sample.Thickness,
@@ -1437,7 +1672,7 @@ namespace LIMSApi.ServiceWORepo
         /// </summary>
         private async Task<TestResultHeader> AutoCreateHeaderForLabTestAsync(long sampleId, long planId, long labTestId)
         {
-            var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(labTestId);
+            var rootLabTestId = await ResolveRootFromGeneralMethodAsync(labTestId);
 
             // Double-check: return existing header if another thread/request already created it
             var existing = await _db.TestResultHeaders
@@ -1445,8 +1680,8 @@ namespace LIMSApi.ServiceWORepo
                 .FirstOrDefaultAsync(h =>
                     h.SampleID == sampleId &&
                     h.TestPlanID == planId &&
-                    ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == labTestId)) ||
-                     (h.LaboratoryTestID == labTestId)));
+                    (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == labTestId) &&
+                    (h.TestID == null || h.TestID == labTestId));
 
             if (existing != null)
                 return existing;
@@ -1470,39 +1705,75 @@ namespace LIMSApi.ServiceWORepo
         }
 
         /// <summary>
-        /// Resolve any test ID (whether LaboratoryTest, SubGroup, or AnalysisType) to its root LaboratoryTest.ID.
-        /// Storing a SubGroup or AnalysisType ID into TestResultHeaders.LaboratoryTestID violates
-        /// the foreign key FK_TestResultHeaders_LaboratoryTests_LaboratoryTestID.
+        /// Root LaboratoryTest.ID for a general (mechanical) plan method.
+        /// GeneralTestMethod.LaboratoryTestID holds a LaboratoryTestSubGroup id: the plan's general-test dropdown
+        /// (LaboratoryTestRepository.GetGeneralTestMethodDropdown) lists sub-groups only. Sub-group and LaboratoryTests ids
+        /// overlap (sub-group 16 "Machined Round Bar" belongs to Tensile 1, while LaboratoryTests 16 is another test), so the
+        /// sub-group table is read first. The id is taken as a LaboratoryTests id only when no sub-group has it
+        /// (dropdown fallback when a lab has no sub-groups yet).
+        /// Storing a sub-group id in TestResultHeaders.LaboratoryTestID breaks pricing and the header FK.
         /// </summary>
-        private async Task<long> ResolveRootLaboratoryTestIdAsync(long id)
+        private async Task<long> ResolveRootFromGeneralMethodAsync(long methodTestId)
+        {
+            if (methodTestId <= 0) return methodTestId;
+
+            var subGroupRoot = await _db.LaboratoryTestSubGroups
+                .Where(sg => sg.ID == methodTestId)
+                .Select(sg => (long?)sg.LaboratoryTestID)
+                .FirstOrDefaultAsync();
+            if (subGroupRoot.HasValue && subGroupRoot.Value > 0)
+                return subGroupRoot.Value;
+
+            return methodTestId;
+        }
+
+        /// <summary>
+        /// Root LaboratoryTest.ID and TestID for a header created during Save (no header id yet).
+        /// General: TestResultGroupDto.TestMethodId is the GeneralTestMethod.ID, so the plan row is read and its
+        /// sub-group id resolved. Without a plan row, LaboratoryTestId is the root id the result-entry payload sent.
+        /// Chemical: LaboratoryTestId is an analysis-type id or a LaboratoryTests id.
+        /// </summary>
+        private async Task<(long rootLabTestId, long? testId)> ResolveSaveGroupTestIdsAsync(TestResultGroupDto g, bool isChemical)
+        {
+            if (isChemical)
+                return (await ResolveChemicalParentLabTestIdAsync(g.LaboratoryTestId), g.LaboratoryTestId);
+
+            if (g.TestMethodId > 0)
+            {
+                var methodTestId = await _db.GeneralTestMethods
+                    .Where(m => m.ID == g.TestMethodId)
+                    .Select(m => (long?)m.LaboratoryTestID)
+                    .FirstOrDefaultAsync();
+                if (methodTestId.HasValue && methodTestId.Value > 0)
+                    return (await ResolveRootFromGeneralMethodAsync(methodTestId.Value), methodTestId.Value);
+            }
+
+            // The result-entry payload sends laboratoryTestId = the root LaboratoryTests id for general tests.
+            return (g.LaboratoryTestId, g.LaboratoryTestId);
+        }
+
+        /// <summary>
+        /// Root LaboratoryTest.ID for a chemical plan id: an analysis-type id (ChemicalTestType.LaboratoryTestAnalysisTypeID,
+        /// ChemicalTestMethod.LaboratoryTestAnalysisTypeID) or a LaboratoryTests id (ChemicalTestType.LaboratoryTestID).
+        /// </summary>
+        private async Task<long> ResolveChemicalParentLabTestIdAsync(long id)
         {
             if (id <= 0) return id;
 
-            // 1. Direct match on LaboratoryTests (Root tests like Charpy ID:8, Hardness Multi-Location ID:11, Tensile ID:1, Hardness ID:7)
-            if (await _db.LaboratoryTests.AnyAsync(t => t.ID == id))
-                return id;
-
-            // 2. Check if it's a SubGroup (e.g. Rockwell HRC ID:19 -> Hardness Test ID:7; Machined Round Bar ID:16 -> Tensile Test ID:1)
-            var subGroup = await _db.LaboratoryTestSubGroups.FirstOrDefaultAsync(sg => sg.ID == id);
-            if (subGroup != null && subGroup.LaboratoryTestID > 0)
-                return subGroup.LaboratoryTestID;
-
-            // 3. Check if it's an AnalysisType (Chemical)
-            var analysisType = await _db.LaboratoryTestAnalysisTypes
-                .Include(a => a.SubGroup)
-                .FirstOrDefaultAsync(a => a.ID == id);
-            if (analysisType?.SubGroup != null && analysisType.SubGroup.LaboratoryTestID > 0)
-                return analysisType.SubGroup.LaboratoryTestID;
-
-            return id;
-        }
-
-        private async Task<long> ResolveChemicalParentLabTestIdAsync(long id)
-        {
             var at = await _db.LaboratoryTestAnalysisTypes
                 .Include(a => a.SubGroup)
                 .FirstOrDefaultAsync(a => a.ID == id);
-            return at?.SubGroup?.LaboratoryTestID ?? await ResolveRootLaboratoryTestIdAsync(id);
+            if (at?.SubGroup != null && at.SubGroup.LaboratoryTestID > 0)
+                return at.SubGroup.LaboratoryTestID;
+
+            if (await _db.LaboratoryTests.AnyAsync(t => t.ID == id))
+                return id;
+
+            var subGroupRoot = await _db.LaboratoryTestSubGroups
+                .Where(sg => sg.ID == id)
+                .Select(sg => (long?)sg.LaboratoryTestID)
+                .FirstOrDefaultAsync();
+            return subGroupRoot.HasValue && subGroupRoot.Value > 0 ? subGroupRoot.Value : id;
         }
 
         /// <summary>
@@ -1601,6 +1872,23 @@ namespace LIMSApi.ServiceWORepo
         }
 
         /// <summary>
+        /// "IS 1608 - (Part 1) : 2022". Nothing is repeated: the organisation when the standard already starts with it,
+        /// the part when the standard already names it, the year when the version is that year.
+        /// </summary>
+        internal static string BuildMethodCaption(string? org, string? standard, string? part, string? version, string? year)
+        {
+            var std = (standard ?? "").Trim();
+            var o = (org ?? "").Trim();
+            var name = o.Length > 0 && !std.StartsWith(o, StringComparison.OrdinalIgnoreCase) ? $"{o} {std}" : std;
+            var p = (part ?? "").Trim();
+            if (p.Length > 0 && name.IndexOf(p, StringComparison.OrdinalIgnoreCase) < 0) name += $" - ({p})";
+            var v = (version ?? "").Trim();
+            var y = (year ?? "").Trim();
+            var tail = y.Length > 0 && v.IndexOf(y, StringComparison.OrdinalIgnoreCase) < 0 ? $"{v} {y}".Trim() : v;
+            return (tail.Length > 0 ? $"{name} : {tail}" : name).Trim();
+        }
+
+        /// <summary>
         /// Resolve a stored method standard reference to (versionId, tmsId, caption).
         /// Plans store a VERSION id in StandardID for general methods and a TMS id for
         /// chemical methods — try version first, then TMS.
@@ -1622,8 +1910,7 @@ namespace LIMSApi.ServiceWORepo
             string caption;
             if (ver != null)
             {
-                var part = string.IsNullOrWhiteSpace(spec.Part) ? "" : $" - ({spec.Part})";
-                caption = $"{orgName} {spec.TestMethodStandard}{part} : {ver.Version} {ver.Year}".Trim();
+                caption = BuildMethodCaption(orgName, spec.TestMethodStandard, spec.Part, ver.Version, ver.Year);
             }
             else
                 caption = spec.DisplayTitle ?? $"{orgName} {spec.TestMethodStandard}".Trim();
@@ -1881,6 +2168,7 @@ namespace LIMSApi.ServiceWORepo
             foreach (var p in specParams)
             {
                 if (existingParamIds.Contains(p.ParameterID)) continue;
+                existingParamIds.Add(p.ParameterID);
                 header.Parameters.Add(new TestResultParameter
                 {
                     ParameterID = p.ParameterID,
@@ -1943,59 +2231,110 @@ namespace LIMSApi.ServiceWORepo
                     if (method.LaboratoryTestID <= 0) continue;
 
                     var quantity = method.Quantity > 0 ? method.Quantity : 1;
-                    var rootLabTestId = await ResolveRootLaboratoryTestIdAsync(method.LaboratoryTestID);
+                    var rootLabTestId = await ResolveRootFromGeneralMethodAsync(method.LaboratoryTestID);
 
-                    // Count existing headers to avoid duplicates
-                    var existingCount = await _db.TestResultHeaders.CountAsync(h =>
-                        h.SampleID == sampleId &&
-                        h.TestPlanID == planId &&
-                        ((h.LaboratoryTestID == rootLabTestId && (h.TestID == null || h.TestID == method.LaboratoryTestID)) ||
-                         (h.LaboratoryTestID == method.LaboratoryTestID)));
+                    var methodTestId = method.LaboratoryTestID;
+                    var existingHeader = await _db.TestResultHeaders
+                        .Include(h => h.Parameters)
+                        .FirstOrDefaultAsync(h =>
+                            h.SampleID == sampleId &&
+                            h.TestPlanID == planId &&
+                            (h.LaboratoryTestID == rootLabTestId || h.LaboratoryTestID == methodTestId) &&
+                            (h.TestID == null || h.TestID == methodTestId));
 
-                    var headersToCreate = quantity - existingCount;
-                    if (headersToCreate <= 0) continue;
-
-                    // Build parameters using ISO 17025 hybrid approach
-                    var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
-
-                    for (int i = 0; i < headersToCreate; i++)
+                    if (existingHeader == null)
                     {
+                        // 1 Planned Test Row = 1 TestResultHeader
+                        var baseSeq = await _db.TestResultHeaders
+                            .Where(h => h.SampleID == sampleId && h.LaboratoryTestID == rootLabTestId && h.TestPlanID == planId)
+                            .Select(h => (int?)h.SequenceNo)
+                            .MaxAsync() ?? 0;
+
+                        // Build parameters using ISO 17025 hybrid approach
+                        var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
+
                         var header = new TestResultHeader
                         {
                             SampleID = sampleId,
                             LaboratoryTestID = rootLabTestId,
                             TestID = method.LaboratoryTestID,
                             TestPlanID = planId,
-                            SequenceNo = existingCount + i + 1, // Specimen number (1-based)
+                            SequenceNo = baseSeq + 1,
                             CreatedBy = loggedInUser.EmployeeID,
                             CreatedOn = DateTime.UtcNow,
                             Status = "Pending"
                         };
 
-                        // Clone parameters for each header
-                        foreach (var p in parameters)
+                        // Clone parameters for each specimen index 0..quantity-1
+                        for (int s = 0; s < quantity; s++)
                         {
-                            header.Parameters.Add(new TestResultParameter
+                            foreach (var p in parameters)
                             {
-                                ParameterID = p.ParameterID,
-                                ParameterName = p.ParameterName,
-                                Unit = p.Unit ?? string.Empty,
-                                Value = null,
-                                Formula = p.Formula,
-                                IsCalculated = p.IsCalculated,
-                                IsAdditional = false,
-                                MinValue = p.MinValue,
-                                MaxValue = p.MaxValue,
-                                SpecMinValue = p.SpecMinValue,
-                                SpecMaxValue = p.SpecMaxValue,
-                                AcceptanceCriteria = p.AcceptanceCriteria,
-                                SpecificationLineID = p.SpecificationLineID,
-                                ParameterType = p.ParameterType,
-                            });
+                                header.Parameters.Add(new TestResultParameter
+                                {
+                                    ParameterID = p.ParameterID,
+                                    ParameterName = p.ParameterName,
+                                    Unit = p.Unit ?? string.Empty,
+                                    Value = null,
+                                    Formula = p.Formula,
+                                    FormulaExpression = p.Formula,
+                                    IsCalculated = p.IsCalculated,
+                                    IsAdditional = false,
+                                    MinValue = p.MinValue,
+                                    MaxValue = p.MaxValue,
+                                    SpecMinValue = p.SpecMinValue,
+                                    SpecMaxValue = p.SpecMaxValue,
+                                    AcceptanceCriteria = p.AcceptanceCriteria,
+                                    SpecificationLineID = p.SpecificationLineID,
+                                    ParameterType = p.ParameterType,
+                                    DecimalPrecision = p.DecimalPrecision,
+                                    IsReportable = p.IsReportable,
+                                    SpecimenIndex = s
+                                });
+                            }
                         }
 
                         _db.TestResultHeaders.Add(header);
                         response.HeadersCreated++;
+                    }
+                    else
+                    {
+                        // Header already exists; ensure specimen parameter rows exist up to planned quantity
+                        var currentMaxSpec = existingHeader.Parameters.Any()
+                            ? (existingHeader.Parameters.Max(p => p.SpecimenIndex ?? 0) + 1)
+                            : 0;
+
+                        if (quantity > currentMaxSpec)
+                        {
+                            var parameters = await BuildMechanicalParametersAsync(method.LaboratoryTestID, specIds, response.Warnings);
+                            for (int s = currentMaxSpec; s < quantity; s++)
+                            {
+                                foreach (var p in parameters)
+                                {
+                                    existingHeader.Parameters.Add(new TestResultParameter
+                                    {
+                                        ParameterID = p.ParameterID,
+                                        ParameterName = p.ParameterName,
+                                        Unit = p.Unit ?? string.Empty,
+                                        Value = null,
+                                        Formula = p.Formula,
+                                        FormulaExpression = p.Formula,
+                                        IsCalculated = p.IsCalculated,
+                                        IsAdditional = false,
+                                        MinValue = p.MinValue,
+                                        MaxValue = p.MaxValue,
+                                        SpecMinValue = p.SpecMinValue,
+                                        SpecMaxValue = p.SpecMaxValue,
+                                        AcceptanceCriteria = p.AcceptanceCriteria,
+                                        SpecificationLineID = p.SpecificationLineID,
+                                        ParameterType = p.ParameterType,
+                                        DecimalPrecision = p.DecimalPrecision,
+                                        IsReportable = p.IsReportable,
+                                        SpecimenIndex = s
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2113,122 +2452,214 @@ namespace LIMSApi.ServiceWORepo
                     .ToListAsync();
             }
 
-            // 4. Map parameters: If labTestSubGroupParams exist, use them as source of truth and attach spec requirements
+            // 4. Map parameters. ONE row per parameter: the lines of one parameter only differ by their conditions
+            // (size band, heat treatment, product condition, test condition, product size, orientation). Which of them
+            // applies is decided by the conditions chosen on the result screen, so the new row starts with the grade
+            // default (the line that has no condition). When the parameter only has conditional lines it starts without
+            // a limit and the screen fills it in as soon as the conditions are known.
+            var linesByParam = specLines
+                .Where(sl => sl.ParameterID.HasValue)
+                .GroupBy(sl => sl.ParameterID!.Value)
+                .ToDictionary(g => g.Key, g => g.OrderBy(sl => sl.ID).ToList());
+
+            static bool HasNoCondition(SpecificationLine l) =>
+                !l.DimensionalFactorID.HasValue && !l.HeatTreatmentID.HasValue
+                && !l.ProductConditionID1.HasValue && !l.ProductConditionID2.HasValue
+                && string.IsNullOrWhiteSpace(l.TestCondition)
+                && !l.ProductSizeMasterID.HasValue && !l.SpecimenOrientationID.HasValue;
+
+            void AddParameterRow(ParameterMaster pm, List<SpecificationLine> paramLines, bool reportable)
+            {
+                var applied = paramLines.FirstOrDefault(HasNoCondition);
+                var meta = applied ?? paramLines.FirstOrDefault();
+                var formulaExpr = !string.IsNullOrWhiteSpace(meta?.Equation) ? meta!.Equation!.Trim() : pm.Formula;
+                var isCalc = !string.IsNullOrWhiteSpace(meta?.Equation) || pm.IsCalculated;
+                var unit = pm.ParameterUnit?.Name ?? meta?.ParameterUnit?.Name ?? string.Empty;
+
+                result.Add(new TestResultParameter
+                {
+                    ParameterID = pm.ID,
+                    ParameterName = pm.Name,
+                    Unit = unit,
+                    Formula = formulaExpr,
+                    FormulaExpression = formulaExpr,
+                    IsCalculated = isCalc,
+                    Value = null,
+                    IsAdditional = false,
+                    MinValue = applied?.MinValue,
+                    MaxValue = applied?.MaxValue,
+                    SpecMinValue = applied?.MinValue,
+                    SpecMaxValue = applied?.MaxValue,
+                    AcceptanceCriteria = applied?.Notes,
+                    SpecificationLineID = applied?.ID,
+                    ParameterType = pm.ParameterType ?? "Quantitative",
+                    DecimalPrecision = pm.DecimalPrecision,
+                    IsReportable = reportable
+                });
+            }
+
+            bool OwnedByThisTest(SpecificationLine sl) =>
+                sl.LaboratoryTestID.HasValue
+                && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value));
+
+            // 2b. Check active published Template-Configured layout for this test/subgroup.
+            // When a published layout defines Template Configured parameter rows (both dbMasterId rows
+            // and custom manual-entry rows such as "Location of Fracture"), seed those rows so every
+            // configured row renders as an editable input even before LaboratoryTestSubGroupParameters exist.
+            var templateConfiguredRows = new List<(long? MasterId, string Label, string Unit, string InputType)>();
+            if (targetSubGroupIds.Any() || targetLabTestIds.Any())
+            {
+                var publishedLayouts = await _db.TestLayoutTemplates
+                    .Where(t => t.IsActive && t.Status == "Published" && (
+                        (t.LaboratoryTestSubGroupID.HasValue && targetSubGroupIds.Contains(t.LaboratoryTestSubGroupID.Value)) ||
+                        (t.LaboratoryTestID.HasValue && targetLabTestIds.Contains(t.LaboratoryTestID.Value))))
+                    .OrderByDescending(t => t.LaboratoryTestSubGroupID.HasValue && targetSubGroupIds.Contains(t.LaboratoryTestSubGroupID.Value))
+                    .ThenByDescending(t => t.IsDefault)
+                    .ThenByDescending(t => t.ID)
+                    .Select(t => t.LayoutConfigJson)
+                    .FirstOrDefaultAsync();
+
+                if (!string.IsNullOrWhiteSpace(publishedLayouts))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(publishedLayouts);
+                        if (doc.RootElement.TryGetProperty("sections", out var secs) && secs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        {
+                            foreach (var sec in secs.EnumerateArray())
+                            {
+                                if (sec.TryGetProperty("config", out var cfg) && cfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                {
+                                    if (cfg.TryGetProperty("enabled", out var en) && en.ValueKind == System.Text.Json.JsonValueKind.False)
+                                        continue;
+                                    var sType = sec.TryGetProperty("type", out var tp) ? (tp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                    if (sType is not ("parameter" or "param" or "specimen" or "spm"))
+                                        continue;
+                                    var dm = cfg.TryGetProperty("sectionDataMode", out var dmp) ? (dmp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                    if (dm is not ("template" or "template_configured"))
+                                        continue;
+                                    if (cfg.TryGetProperty("tableRows", out var tRows) && tRows.ValueKind == System.Text.Json.JsonValueKind.Array)
+                                    {
+                                        foreach (var r in tRows.EnumerateArray())
+                                        {
+                                            if (r.TryGetProperty("visible", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.False)
+                                                continue;
+                                            var bindMode = r.TryGetProperty("bindingMode", out var bm) ? (bm.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                            if (bindMode == "static")
+                                                continue;
+                                            long? masterId = null;
+                                            if (r.TryGetProperty("dbMasterId", out var mid) && mid.ValueKind == System.Text.Json.JsonValueKind.Number && mid.TryGetInt64(out var idVal) && idVal > 0)
+                                                masterId = idVal;
+                                            var lbl = r.TryGetProperty("label", out var lp) ? (lp.GetString() ?? "").Trim() : "";
+                                            var unit = r.TryGetProperty("unit", out var up) ? (up.GetString() ?? "").Trim() : "";
+                                            var inputType = r.TryGetProperty("inputType", out var itp) ? (itp.GetString() ?? "").Trim() : "";
+                                            if (masterId.HasValue || !string.IsNullOrWhiteSpace(lbl))
+                                            {
+                                                bool already = masterId.HasValue
+                                                    ? templateConfiguredRows.Any(x => x.MasterId == masterId)
+                                                    : templateConfiguredRows.Any(x => !x.MasterId.HasValue && string.Equals(x.Label, lbl, StringComparison.OrdinalIgnoreCase));
+                                                if (!already)
+                                                    templateConfiguredRows.Add((masterId, lbl, unit == "—" ? "" : unit, inputType));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { /* ignore malformed JSON */ }
+                }
+            }
+
             if (labTestSubGroupParams.Any())
             {
+                // The parameters configured on the test are the source of truth; spec lines only supply their limits
                 foreach (var sgp in labTestSubGroupParams)
                 {
                     var pm = sgp.Parameter;
-                    if (pm == null) continue;
-
-                    var specLine = specLines.FirstOrDefault(sl => sl.ParameterID == sgp.ParameterID);
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine?.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine?.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name
-                        ?? specLine?.ParameterUnit?.Name
-                        ?? string.Empty;
-
-                    result.Add(new TestResultParameter
-                    {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine?.MinValue,
-                        MaxValue = specLine?.MaxValue,
-                        SpecMinValue = specLine?.MinValue,
-                        SpecMaxValue = specLine?.MaxValue,
-                        AcceptanceCriteria = specLine?.Notes,
-                        SpecificationLineID = specLine?.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = sgp.IsReportable
-                    });
+                    if (pm == null || result.Any(r => r.ParameterID == pm.ID)) continue;
+                    AddParameterRow(pm, linesByParam.TryGetValue(pm.ID, out var own) ? own : new List<SpecificationLine>(), sgp.IsReportable);
                 }
 
-                // Also attach any specification lines explicitly mapped to this laboratory test that weren't in subGroup params
-                var explicitTestSpecLines = specLines
-                    .Where(sl => sl.LaboratoryTestID.HasValue
-                        && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value))
-                        && !result.Any(r => r.ParameterID == sl.ParameterID))
-                    .ToList();
-
-                foreach (var specLine in explicitTestSpecLines)
+                // Parameters the grade explicitly maps to this test but the test master does not list
+                foreach (var group in specLines.Where(OwnedByThisTest).Where(sl => sl.Parameter != null).GroupBy(sl => sl.ParameterID!.Value))
                 {
-                    var pm = specLine.Parameter;
-                    if (pm == null) continue;
+                    if (result.Any(r => r.ParameterID == group.Key)) continue;
+                    AddParameterRow(group.First().Parameter!, group.OrderBy(sl => sl.ID).ToList(), true);
+                }
+            }
+            else if (templateConfiguredRows.Any())
+            {
+                // Published Template Configured layout defines the exact rows for this test
+                var masterIds = templateConfiguredRows.Where(x => x.MasterId.HasValue).Select(x => x.MasterId!.Value).Distinct().ToList();
+                var templateMasters = masterIds.Any()
+                    ? await _db.ParameterMasters
+                        .Include(pm => pm.ParameterUnit)
+                        .Where(pm => masterIds.Contains(pm.ID))
+                        .ToDictionaryAsync(pm => pm.ID)
+                    : new Dictionary<long, ParameterMaster>();
 
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name ?? specLine.ParameterUnit?.Name ?? string.Empty;
-
-                    result.Add(new TestResultParameter
+                foreach (var row in templateConfiguredRows)
+                {
+                    if (row.MasterId.HasValue)
                     {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine.MinValue,
-                        MaxValue = specLine.MaxValue,
-                        SpecMinValue = specLine.MinValue,
-                        SpecMaxValue = specLine.MaxValue,
-                        AcceptanceCriteria = specLine.Notes,
-                        SpecificationLineID = specLine.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = true
-                    });
+                        if (!templateMasters.TryGetValue(row.MasterId.Value, out var pm) || result.Any(r => r.ParameterID == pm.ID)) continue;
+                        AddParameterRow(pm, linesByParam.TryGetValue(pm.ID, out var own) ? own : new List<SpecificationLine>(), true);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(row.Label) && !result.Any(r => r.ParameterID == 0 && string.Equals(r.ParameterName, row.Label, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        result.Add(new TestResultParameter
+                        {
+                            ParameterID = 0,
+                            ParameterName = row.Label,
+                            Unit = row.Unit,
+                            Value = null,
+                            IsAdditional = false,
+                            ParameterType = string.Equals(row.InputType, "Decimal", StringComparison.OrdinalIgnoreCase) || string.Equals(row.InputType, "Number", StringComparison.OrdinalIgnoreCase)
+                                ? "Quantitative"
+                                : "Qualitative",
+                            IsReportable = true
+                        });
+                    }
                 }
             }
             else
             {
-                // If no subGroup parameters configured in master, use specification lines that specifically match this test or unassigned
-                var applicableSpecLines = specLines
-                    .Where(sl => sl.LaboratoryTestID.HasValue && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value)))
-                    .ToList();
-
+                // No parameters configured in the test master: use the grade lines of this test, else the unassigned ones
+                var applicableSpecLines = specLines.Where(OwnedByThisTest).ToList();
                 if (!applicableSpecLines.Any())
                 {
                     applicableSpecLines = specLines.Where(sl => !sl.LaboratoryTestID.HasValue).ToList();
+
+                    // When falling back to unassigned grade lines (e.g. Brinell Hardness Test on a multi-test grade
+                    // like ASTM A335 P91 that contains Tensile + Brinell + Vickers + Rockwell lines), narrow strictly
+                    // to the domain keyword of this test/subgroup so unrelated parameters are not polluted into the test.
+                    var testContext = $"{labTestName} {subGroup?.Name} {labTest?.Name}".ToLowerInvariant();
+                    var domainKeywords = new[]
+                    {
+                        "brinell", "vickers", "rockwell", "knoop", "shore", "micro-hardness", "microhardness",
+                        "charpy", "izod", "impact", "bend", "flattening", "flaring", "tensile", "hardness"
+                    };
+                    foreach (var kw in domainKeywords)
+                    {
+                        if (!testContext.Contains(kw)) continue;
+                        var matchedByDomain = applicableSpecLines
+                            .Where(sl => sl.Parameter != null &&
+                                !string.IsNullOrWhiteSpace(sl.Parameter.Name) &&
+                                sl.Parameter.Name.ToLowerInvariant().Contains(kw))
+                            .ToList();
+                        if (matchedByDomain.Any())
+                        {
+                            applicableSpecLines = matchedByDomain;
+                            break;
+                        }
+                    }
                 }
 
-                foreach (var specLine in applicableSpecLines)
+                foreach (var group in applicableSpecLines.Where(sl => sl.Parameter != null).GroupBy(sl => sl.ParameterID!.Value))
                 {
-                    var pm = specLine.Parameter;
-                    if (pm == null) continue;
-
-                    var formulaExpr = !string.IsNullOrWhiteSpace(specLine.Equation) ? specLine.Equation.Trim() : pm.Formula;
-                    var isCalc = !string.IsNullOrWhiteSpace(specLine.Equation) || pm.IsCalculated;
-                    var unit = pm.ParameterUnit?.Name ?? specLine.ParameterUnit?.Name ?? string.Empty;
-
-                    result.Add(new TestResultParameter
-                    {
-                        ParameterID = pm.ID,
-                        ParameterName = pm.Name,
-                        Unit = unit,
-                        Formula = formulaExpr,
-                        FormulaExpression = formulaExpr,
-                        IsCalculated = isCalc,
-                        Value = null,
-                        IsAdditional = false,
-                        MinValue = specLine.MinValue,
-                        MaxValue = specLine.MaxValue,
-                        SpecMinValue = specLine.MinValue,
-                        SpecMaxValue = specLine.MaxValue,
-                        AcceptanceCriteria = specLine.Notes,
-                        SpecificationLineID = specLine.ID,
-                        ParameterType = pm.ParameterType ?? "Quantitative",
-                        DecimalPrecision = pm.DecimalPrecision,
-                        IsReportable = true
-                    });
+                    if (result.Any(r => r.ParameterID == group.Key)) continue;
+                    AddParameterRow(group.First().Parameter!, group.OrderBy(sl => sl.ID).ToList(), true);
                 }
             }
 
@@ -2596,12 +3027,142 @@ namespace LIMSApi.ServiceWORepo
                 if (header.Status != "Started" && header.Status != "In-Progress" && header.Status != "In Progress")
                     throw new InvalidOperationException($"Cannot complete test in '{header.Status}' status. Only 'Started' or 'In-Progress' tests can be completed.");
 
-                // Validate parameter values completeness
-                var missingValues = header.Parameters.Where(p => p.Value == null).ToList();
-                if (missingValues.Any())
+                // Validate parameter values completeness (scoped to active layout when Template Configured or Reading-grid layout)
+                var hasRecordedReadings = await _db.TestResultReadings
+                    .AnyAsync(r => r.TestResultHeaderID == header.ID && !r.IsVoided);
+
+                var paramsToValidate = header.Parameters.ToList();
+                bool isReadingOnlyLayout = false;
+
+                string? layoutJson = header.LayoutSnapshotJson;
+                if (string.IsNullOrWhiteSpace(layoutJson) && header.LayoutTemplateId.HasValue)
                 {
-                    var missingNames = string.Join(", ", missingValues.Select(p => p.ParameterName));
-                    throw new InvalidOperationException($"Cannot complete test. The following parameters have not been recorded: {missingNames}. All parameters must have recorded values before completing test.");
+                    layoutJson = await _db.TestLayoutTemplates
+                        .Where(t => t.ID == header.LayoutTemplateId.Value)
+                        .Select(t => t.LayoutConfigJson)
+                        .FirstOrDefaultAsync();
+                }
+
+                if (!string.IsNullOrWhiteSpace(layoutJson))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(layoutJson);
+                        if (doc.RootElement.TryGetProperty("sections", out var secs) && secs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        {
+                            bool hasParamOrSpm = false;
+                            bool hasReadingOrLoc = false;
+                            var templateRowIds = new HashSet<long>();
+                            var templateRowNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            bool isTemplateMode = false;
+
+                            foreach (var sec in secs.EnumerateArray())
+                            {
+                                if (sec.TryGetProperty("config", out var cfg) && cfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                {
+                                    if (cfg.TryGetProperty("enabled", out var en) && en.ValueKind == System.Text.Json.JsonValueKind.False)
+                                        continue;
+                                }
+                                var sType = sec.TryGetProperty("type", out var tp) ? (tp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                if (sType is "parameter" or "param" or "specimen" or "spm")
+                                {
+                                    hasParamOrSpm = true;
+                                    if (sec.TryGetProperty("config", out var secCfg) && secCfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                    {
+                                        var dm = secCfg.TryGetProperty("sectionDataMode", out var dmp) ? (dmp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                        if (dm is "template" or "template_configured")
+                                        {
+                                            isTemplateMode = true;
+                                            if (secCfg.TryGetProperty("tableRows", out var tRows) && tRows.ValueKind == System.Text.Json.JsonValueKind.Array)
+                                            {
+                                                foreach (var r in tRows.EnumerateArray())
+                                                {
+                                                    if (r.TryGetProperty("visible", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.False) continue;
+                                                    if (r.TryGetProperty("dbMasterId", out var mid) && mid.ValueKind == System.Text.Json.JsonValueKind.Number && mid.TryGetInt64(out var idVal))
+                                                        templateRowIds.Add(idVal);
+                                                    if (r.TryGetProperty("dbMasterName", out var mn) && mn.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(mn.GetString()))
+                                                        templateRowNames.Add(mn.GetString()!.Trim());
+                                                    if (r.TryGetProperty("label", out var lbl) && lbl.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(lbl.GetString()))
+                                                        templateRowNames.Add(lbl.GetString()!.Trim());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (sType is "reading" or "location" or "loc" or "traverse" or "case_depth")
+                                {
+                                    hasReadingOrLoc = true;
+                                }
+                            }
+
+                            if (!hasParamOrSpm && hasReadingOrLoc)
+                            {
+                                isReadingOnlyLayout = true;
+                            }
+                            else if (isTemplateMode && (templateRowIds.Count > 0 || templateRowNames.Count > 0))
+                            {
+                                var scoped = header.Parameters.Where(p =>
+                                    templateRowIds.Contains(p.ParameterID) ||
+                                    (!string.IsNullOrWhiteSpace(p.ParameterName) && templateRowNames.Contains(p.ParameterName.Trim()))).ToList();
+                                if (scoped.Any())
+                                    paramsToValidate = scoped;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed layout JSON and fall back to default validation
+                    }
+                }
+
+                if (isReadingOnlyLayout)
+                {
+                    var hasAnyRecordedParam = header.Parameters.Any(p =>
+                        p.Value != null || !string.IsNullOrWhiteSpace(p.Remarks) || !string.IsNullOrWhiteSpace(p.ResultStatus));
+                    if (!hasRecordedReadings && !hasAnyRecordedParam)
+                    {
+                        throw new InvalidOperationException("Cannot complete test. Please record readings before completing the test.");
+                    }
+                }
+                else
+                {
+                    var textResultIds = await LoadTextResultParameterIdsAsync(paramsToValidate.Select(x => x.ParameterID));
+                    bool HasRecordedValue(TestResultParameter p)
+                    {
+                        var lowerName = (p.ParameterName ?? "").Trim().ToLowerInvariant();
+                        bool isText = (p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
+                            || textResultIds.Contains(p.ParameterID)
+                            || p.ParameterID == 0
+                            || lowerName.Contains("specimen type")
+                            || lowerName.Contains("type of specimen")
+                            || lowerName.Contains("specimen size")
+                            || lowerName.Contains("size of specimen")
+                            || lowerName.Contains("location of fracture");
+                        return isText
+                            ? (p.Value != null || !string.IsNullOrWhiteSpace(p.Remarks) || !string.IsNullOrWhiteSpace(p.ResultStatus))
+                            : (p.Value != null);
+                    }
+
+                    // Validate per unique (ParameterID, Name-for-custom, SpecimenIndex) slot so a legacy duplicate row with null value
+                    // cannot block completion when the same specimen slot already has a recorded value.
+                    var missingSlots = paramsToValidate
+                        .GroupBy(p => new
+                        {
+                            p.ParameterID,
+                            CustomKey = p.ParameterID > 0 ? string.Empty : (p.ParameterName ?? string.Empty).Trim().ToLowerInvariant(),
+                            SpecIdx = p.SpecimenIndex ?? 0
+                        })
+                        .Where(grp => !grp.Any(HasRecordedValue))
+                        .Select(grp => grp.First().ParameterName)
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    if (missingSlots.Any())
+                    {
+                        var missingNames = string.Join(", ", missingSlots);
+                        throw new InvalidOperationException($"Cannot complete test. The following parameters have not been recorded: {missingNames}. All parameters must have recorded values before completing test.");
+                    }
                 }
 
                 // --- Preparation Validation ---
@@ -3001,7 +3562,8 @@ namespace LIMSApi.ServiceWORepo
                 p.Remarks,
                 p.DecimalPrecision,
                 p.ConversionFactor,
-                p.ConvertedValue
+                p.ConvertedValue,
+                specimenIndex = p.SpecimenIndex
             }).ToList();
 
             return parameters;
@@ -3335,7 +3897,8 @@ namespace LIMSApi.ServiceWORepo
             if (param == null) throw new KeyNotFoundException("Parameter not found.");
 
             var header = await _db.TestResultHeaders.FindAsync(param.TestResultHeaderID);
-            if (header != null && header.Status != "Pending" && header.Status != "VerificationRejected")
+            var lockedStatuses = new[] { "Completed", "PendingVerification", "Verified" };
+            if (header != null && lockedStatuses.Contains(header.Status))
                 throw new InvalidOperationException($"Cannot delete parameter — test configuration is locked in '{header.Status}' status.");
 
             _db.TestResultParameters.Remove(param);
@@ -3387,6 +3950,91 @@ namespace LIMSApi.ServiceWORepo
         // =====================================================================
         //  GET PARAMETERS FOR TEST METHOD (WITH MATCHED SPEC RANGES)
         // =====================================================================
+        /// <summary>
+        /// Picks the specification line whose conditions (dimensional factor + limit, heat treatment,
+        /// product condition 1/2, test condition, product size, orientation) match what was selected on the
+        /// header. A line that leaves a condition empty is a wildcard. The line with the most matching
+        /// conditions wins; with nothing selected the first line is kept (same as before).
+        /// </summary>
+        /// <summary>
+        /// True when every value of the segment lies inside the band. An empty bound is open; the symbols
+        /// &gt; and &lt; exclude the boundary, anything else (≥, ≤, empty) includes it. Mirrors segmentWithinBand in
+        /// LIMS/src/app/utility/helper/spec-condition.helper.ts.
+        /// </summary>
+        internal static bool SegmentWithinBand(
+            string? segLowerSymbol, decimal? segLower, string? segUpperSymbol, decimal? segUpper,
+            string? bandLowerSymbol, decimal? bandLower, string? bandUpperSymbol, decimal? bandUpper)
+        {
+            static bool StrictLower(string? s) => (s ?? "").Trim() == ">";
+            static bool StrictUpper(string? s) => (s ?? "").Trim() == "<";
+
+            if (bandLower.HasValue)
+            {
+                if (!segLower.HasValue || segLower.Value < bandLower.Value) return false;
+                if (segLower.Value == bandLower.Value && StrictLower(bandLowerSymbol) && !StrictLower(segLowerSymbol)) return false;
+            }
+            if (bandUpper.HasValue)
+            {
+                if (!segUpper.HasValue || segUpper.Value > bandUpper.Value) return false;
+                if (segUpper.Value == bandUpper.Value && StrictUpper(bandUpperSymbol) && !StrictUpper(segUpperSymbol)) return false;
+            }
+            return true;
+        }
+
+        private static SpecificationLine? PickMostSpecificSpecLine(IEnumerable<SpecificationLine> candidates, TestResultHeader header)
+        {
+            SpecificationLine? best = null;
+            var bestScore = -1;
+            foreach (var l in candidates)
+            {
+                var score = 0;
+                var ok = true;
+
+                void Check(bool lineHasValue, bool selected, bool equal)
+                {
+                    if (!lineHasValue) return;      // wildcard on the line
+                    if (!selected) return;          // nothing selected for this condition yet
+                    if (equal) score++; else ok = false;
+                }
+
+                // The header holds the chosen segment of the factor (e.g. "≥ 20 ≤ 25"); a line matches when that
+                // segment lies inside the line's own band (e.g. "≥ 20 ≤ 40"). An older save holding a whole band
+                // is a segment too, so equal bands still match.
+                Check(l.DimensionalFactorID.HasValue, header.SpecDimensionalFactorID.HasValue,
+                    l.DimensionalFactorID == header.SpecDimensionalFactorID
+                    && SegmentWithinBand(
+                        header.SpecDimLowerSymbol, header.SpecDimLowerValue, header.SpecDimUpperSymbol, header.SpecDimUpperValue,
+                        l.LowerLimitValue, l.LowerLimitDecimalValue, l.UpperLimitValue, l.UpperLimitDecimalValue));
+                Check(l.HeatTreatmentID.HasValue, header.SpecHeatTreatmentID.HasValue, l.HeatTreatmentID == header.SpecHeatTreatmentID);
+                Check(l.ProductConditionID1.HasValue || l.ProductConditionID2.HasValue,
+                    header.SpecProductConditionID1.HasValue || header.SpecProductConditionID2.HasValue,
+                    l.ProductConditionID1 == header.SpecProductConditionID1 && l.ProductConditionID2 == header.SpecProductConditionID2);
+                Check(!string.IsNullOrWhiteSpace(l.TestCondition), !string.IsNullOrWhiteSpace(header.SpecTestCondition),
+                    string.Equals(l.TestCondition?.Trim(), header.SpecTestCondition?.Trim(), StringComparison.OrdinalIgnoreCase));
+                Check(l.ProductSizeMasterID.HasValue, header.SpecProductSizeMasterID.HasValue, l.ProductSizeMasterID == header.SpecProductSizeMasterID);
+                Check(l.SpecimenOrientationID.HasValue, header.SpecSpecimenOrientationID.HasValue, l.SpecimenOrientationID == header.SpecSpecimenOrientationID);
+
+                if (!ok) continue;
+                if (score > bestScore) { best = l; bestScore = score; }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Parameters whose master Input Type is Text: their result is a sentence (e.g. "Location of Fracture"), kept in
+        /// Remarks, so a filled Remarks counts as the recorded value (same rule as Qualitative / Reported parameters).
+        /// </summary>
+        private async Task<HashSet<long>> LoadTextResultParameterIdsAsync(IEnumerable<long> parameterIds)
+        {
+            var ids = parameterIds.Where(i => i > 0).Distinct().ToList();
+            if (ids.Count == 0) return new HashSet<long>();
+            var textIds = await _db.ParameterMasters
+                .Where(p => ids.Contains(p.ID) && p.InputType == "Text")
+                .Select(p => p.ID)
+                .ToListAsync();
+            return textIds.ToHashSet();
+        }
+
         public async Task<List<MethodParameterForHeaderDto>> GetMethodParametersForHeader(long headerId, long methodOrVersionId)
         {
             var header = await _db.TestResultHeaders
@@ -3528,13 +4176,13 @@ namespace LIMSApi.ServiceWORepo
                 SpecificationLine? matchedLine = null;
                 foreach (var gradeId in candidateSpecGradeIds)
                 {
-                    matchedLine = specLines.FirstOrDefault(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == vp.ParameterID);
+                    matchedLine = PickMostSpecificSpecLine(specLines.Where(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == vp.ParameterID), header);
                     if (matchedLine != null) break;
                 }
 
                 if (matchedLine == null && candidateSpecGradeIds.Any())
                 {
-                    matchedLine = specLines.FirstOrDefault(sl => sl.ParameterID == vp.ParameterID);
+                    matchedLine = PickMostSpecificSpecLine(specLines.Where(sl => sl.ParameterID == vp.ParameterID), header);
                 }
 
                 var unit = vp.ParameterUnit?.Name
@@ -3690,9 +4338,11 @@ namespace LIMSApi.ServiceWORepo
             {
                 foreach (var gradeId in candidateSpecGradeIds)
                 {
-                    specLine = await _db.SpecificationLines
+                    var gradeLines = await _db.SpecificationLines
                         .Include(sl => sl.ParameterUnit)
-                        .FirstOrDefaultAsync(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == dto.ParameterID);
+                        .Where(sl => sl.SpecificationGradeID == gradeId && sl.ParameterID == dto.ParameterID)
+                        .ToListAsync();
+                    specLine = PickMostSpecificSpecLine(gradeLines, header);
                     if (specLine != null) break;
                 }
             }
@@ -3781,6 +4431,10 @@ namespace LIMSApi.ServiceWORepo
             var header = await _db.TestResultHeaders.FindAsync(headerId);
             if (header == null) throw new KeyNotFoundException("Header not found.");
             if (!header.IsActive) throw new InvalidOperationException("Header is inactive.");
+
+            if (header.Status != "Completed")
+                throw new InvalidOperationException(
+                    $"Test result must be in 'Completed' status to submit for verification. Current status: '{header.Status}'.");
 
             // Fix 3B — Guard: workflow must be configured before marking header and starting workflow
             var verificationEntityType = WorkFlowEntityTypeExtensions.GetEntityType(WorkFlowEntityType.Test_Verification);
@@ -4874,6 +5528,12 @@ namespace LIMSApi.ServiceWORepo
             _db.TestResultAuditLogs.Add(log);
         }
 
+        /// <summary>
+        /// A reading is identified by parameter + specimen + location + sequence number. The client may send the id of
+        /// a reading it loaded, but a reading it sends without an id (every save of the result screen) is matched to the
+        /// stored one by that key, so a save does not duplicate rows and every changed value is audited.
+        /// Stored readings that were not sent again are deactivated (soft delete), so emptied lists really clear.
+        /// </summary>
         private async Task SyncReadingsAsync(long headerId, List<TestResultReadingDto> dtos)
         {
             var existing = await _db.TestResultReadings
@@ -4884,6 +5544,21 @@ namespace LIMSApi.ServiceWORepo
                 .Where(p => p.TestResultHeaderID == headerId)
                 .ToListAsync();
             var validParamSet = new HashSet<long>(headerParams.Select(p => p.ID));
+
+            static string KeyOf(string? parameterCode, string? specimenCode, string? locationCode, int sequenceNo) =>
+                string.Join("|",
+                    (parameterCode ?? "").Trim().ToLowerInvariant(),
+                    string.IsNullOrWhiteSpace(specimenCode) ? "s1" : specimenCode.Trim().ToLowerInvariant(),
+                    (locationCode ?? "").Trim().ToLowerInvariant(),
+                    sequenceNo);
+
+            var byKey = new Dictionary<string, TestResultReading>();
+            foreach (var r in existing)
+            {
+                // the first stored row of a key is the one a save updates (older duplicates are deactivated below)
+                byKey.TryAdd(KeyOf(r.ParameterCode, r.SpecimenCode, r.LocationCode, r.SequenceNo), r);
+            }
+            var matchedIds = new HashSet<long>();
 
             foreach (var dto in dtos)
             {
@@ -4902,23 +5577,36 @@ namespace LIMSApi.ServiceWORepo
                     }
                 }
 
+                var specimenCode = string.IsNullOrWhiteSpace(dto.SpecimenCode) ? "S1" : dto.SpecimenCode;
+                TestResultReading? match = null;
                 if (dto.Id > 0)
                 {
-                    var match = existing.FirstOrDefault(r => r.ID == dto.Id);
-                    if (match != null)
+                    match = existing.FirstOrDefault(r => r.ID == dto.Id && !matchedIds.Contains(r.ID));
+                }
+                if (match == null && byKey.TryGetValue(KeyOf(dto.ParameterCode, specimenCode, dto.LocationCode, dto.SequenceNo), out var byNaturalKey)
+                    && !matchedIds.Contains(byNaturalKey.ID))
+                {
+                    match = byNaturalKey;
+                }
+
+                if (match != null)
+                {
+                    matchedIds.Add(match.ID);
+                    if (match.Value != dto.Value)
                     {
-                        if (match.Value != dto.Value)
-                        {
-                            await LogAuditInternalAsync(headerId, "TestResultReading", match.ID, "Value", match.Value?.ToString(), dto.Value?.ToString(), dto.VoidReason);
-                        }
-                        if (validParamId.HasValue) match.TestResultParameterID = validParamId;
-                        match.Value = dto.Value;
-                        match.Unit = dto.Unit;
-                        match.IsVoided = dto.IsVoided ?? false;
-                        match.VoidReason = dto.VoidReason;
-                        match.ModifiedBy = loggedInUser.EmployeeID;
-                        match.ModifiedOn = DateTime.UtcNow;
+                        await LogAuditInternalAsync(headerId, "TestResultReading", match.ID, "Value", match.Value?.ToString(), dto.Value?.ToString(), dto.VoidReason);
                     }
+                    if (validParamId.HasValue) match.TestResultParameterID = validParamId;
+                    match.ParameterCode = dto.ParameterCode;
+                    match.SpecimenCode = specimenCode;
+                    match.LocationCode = dto.LocationCode;
+                    match.SequenceNo = dto.SequenceNo;
+                    match.Value = dto.Value;
+                    match.Unit = dto.Unit;
+                    match.IsVoided = dto.IsVoided ?? false;
+                    match.VoidReason = dto.VoidReason;
+                    match.ModifiedBy = loggedInUser.EmployeeID;
+                    match.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
@@ -4927,7 +5615,7 @@ namespace LIMSApi.ServiceWORepo
                         TestResultHeaderID = headerId,
                         TestResultParameterID = validParamId,
                         ParameterCode = dto.ParameterCode,
-                        SpecimenCode = string.IsNullOrWhiteSpace(dto.SpecimenCode) ? "S1" : dto.SpecimenCode,
+                        SpecimenCode = specimenCode,
                         LocationCode = dto.LocationCode,
                         SequenceNo = dto.SequenceNo,
                         Value = dto.Value,
@@ -4942,29 +5630,51 @@ namespace LIMSApi.ServiceWORepo
                     _db.TestResultReadings.Add(newReading);
                 }
             }
+
+            foreach (var stale in existing.Where(x => !matchedIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
         }
 
+        /// <summary>
+        /// A location is identified by its code within the header. The client may send the id of a location it loaded;
+        /// one it sends without an id (a location taken from the layout) is matched to the stored one by that code, so a
+        /// save does not duplicate it and the readings recorded under the code keep their location.
+        /// Stored locations that were not sent again are deactivated (soft delete).
+        /// </summary>
         private async Task SyncLocationsAsync(long headerId, List<TestResultLocationDto> dtos)
         {
             var existing = await _db.TestResultLocations
                 .Where(l => l.TestResultHeaderID == headerId && l.IsActive)
                 .ToListAsync();
+            var matchedIds = new HashSet<long>();
 
             foreach (var dto in dtos)
             {
+                TestResultLocation? match = null;
                 if (dto.Id > 0)
                 {
-                    var match = existing.FirstOrDefault(l => l.ID == dto.Id);
-                    if (match != null)
-                    {
-                        match.DisplayName = dto.DisplayName;
-                        match.SequenceNo = dto.SequenceNo;
-                        match.IsReportable = dto.IsReportable ?? true;
-                        match.IsVoided = dto.IsVoided ?? false;
-                        match.VoidReason = dto.VoidReason;
-                        match.ModifiedBy = loggedInUser.EmployeeID;
-                        match.ModifiedOn = DateTime.UtcNow;
-                    }
+                    match = existing.FirstOrDefault(l => l.ID == dto.Id && !matchedIds.Contains(l.ID));
+                }
+                if (match == null && !string.IsNullOrWhiteSpace(dto.LocationCode))
+                {
+                    match = existing.FirstOrDefault(l => !matchedIds.Contains(l.ID)
+                        && string.Equals(l.LocationCode, dto.LocationCode, StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (match != null)
+                {
+                    matchedIds.Add(match.ID);
+                    match.DisplayName = dto.DisplayName;
+                    match.SequenceNo = dto.SequenceNo;
+                    match.IsReportable = dto.IsReportable ?? true;
+                    match.IsVoided = dto.IsVoided ?? false;
+                    match.VoidReason = dto.VoidReason;
+                    match.ModifiedBy = loggedInUser.EmployeeID;
+                    match.ModifiedOn = DateTime.UtcNow;
                 }
                 else
                 {
@@ -4987,6 +5697,13 @@ namespace LIMSApi.ServiceWORepo
                     _db.TestResultLocations.Add(newLoc);
                 }
             }
+
+            foreach (var stale in existing.Where(x => !matchedIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
         }
 
         private async Task SyncTraversePointsAsync(long headerId, List<TestResultTraversePointDto> dtos)
@@ -4994,6 +5711,15 @@ namespace LIMSApi.ServiceWORepo
             var existing = await _db.TestResultTraversePoints
                 .Where(t => t.TestResultHeaderID == headerId && t.IsActive)
                 .ToListAsync();
+
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
 
             foreach (var dto in dtos)
             {
@@ -5038,6 +5764,15 @@ namespace LIMSApi.ServiceWORepo
             var existing = await _db.TestResultChecklistItems
                 .Where(c => c.TestResultHeaderID == headerId && c.IsActive)
                 .ToListAsync();
+
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
 
             foreach (var dto in dtos)
             {
@@ -5085,6 +5820,15 @@ namespace LIMSApi.ServiceWORepo
                 .Where(o => o.TestResultHeaderID == headerId && o.IsActive)
                 .ToListAsync();
 
+            // Rows no longer sent by the client are deactivated (soft delete), so emptied lists really clear
+            var keepIds = dtos.Where(d => d.Id > 0).Select(d => d.Id).ToHashSet();
+            foreach (var stale in existing.Where(x => !keepIds.Contains(x.ID)))
+            {
+                stale.IsActive = false;
+                stale.ModifiedBy = loggedInUser.EmployeeID;
+                stale.ModifiedOn = DateTime.UtcNow;
+            }
+
             foreach (var dto in dtos)
             {
                 if (dto.Id > 0)
@@ -5122,6 +5866,118 @@ namespace LIMSApi.ServiceWORepo
                     _db.TestResultObservations.Add(newObs);
                 }
             }
+        }
+
+        /// <summary>
+        /// Resets all test execution results for a sample (clears parameters, readings, observations, images, extra JSON),
+        /// resetting status to 'Under Testing' and re-populating clean, unentered parameters from the test plan.
+        /// </summary>
+        public async Task<object> ResetSampleResultsAsync(long sampleId)
+        {
+            var sample = await _db.SampleDetails
+                .Include(s => s.TestPlans)
+                .FirstOrDefaultAsync(s => s.ID == sampleId && s.IsActive);
+
+            if (sample == null)
+            {
+                throw new KeyNotFoundException($"Sample {sampleId} not found.");
+            }
+
+            var headers = await _db.TestResultHeaders
+                .Include(h => h.Parameters)
+                .Where(h => h.SampleID == sampleId && h.IsActive)
+                .ToListAsync();
+
+            if (headers.Any())
+            {
+                var headerIds = headers.Select(h => h.ID).ToList();
+
+                // 1. Remove parameters
+                var pParams = await _db.TestResultParameters.Where(p => headerIds.Contains(p.TestResultHeaderID)).ToListAsync();
+                _db.TestResultParameters.RemoveRange(pParams);
+
+                // 2. Remove readings
+                var readings = await _db.TestResultReadings.Where(r => headerIds.Contains(r.TestResultHeaderID)).ToListAsync();
+                _db.TestResultReadings.RemoveRange(readings);
+
+                // 3. Remove locations
+                var locations = await _db.TestResultLocations.Where(l => headerIds.Contains(l.TestResultHeaderID)).ToListAsync();
+                _db.TestResultLocations.RemoveRange(locations);
+
+                // 4. Remove traverse points
+                var points = await _db.TestResultTraversePoints.Where(tp => headerIds.Contains(tp.TestResultHeaderID)).ToListAsync();
+                _db.TestResultTraversePoints.RemoveRange(points);
+
+                // 5. Remove images
+                var images = await _db.TestResultImages.Where(i => headerIds.Contains(i.TestResultHeaderID)).ToListAsync();
+                _db.TestResultImages.RemoveRange(images);
+
+                // 6. Remove observations
+                var obs = await _db.TestResultObservations.Where(o => headerIds.Contains(o.TestResultHeaderID)).ToListAsync();
+                _db.TestResultObservations.RemoveRange(obs);
+
+                // 7. Remove checklist items
+                var checklist = await _db.TestResultChecklistItems.Where(c => headerIds.Contains(c.TestResultHeaderID)).ToListAsync();
+                _db.TestResultChecklistItems.RemoveRange(checklist);
+
+                // 8. Collapse duplicate headers per (TestPlanID, TestID ?? LaboratoryTestID) and reset canonical header fields
+                var groupedHeaders = headers.GroupBy(h => new { h.TestPlanID, MethodId = h.TestID ?? h.LaboratoryTestID });
+                foreach (var group in groupedHeaders)
+                {
+                    var ordered = group.OrderBy(h => h.SequenceNo).ToList();
+                    var primary = ordered.First();
+                    primary.ExecutionExtraJson = null;
+                    primary.PricingDimensionValue = null;
+                    primary.LayoutSnapshotJson = null;
+                    primary.LayoutTemplateId = null;
+                    primary.LayoutVersion = null;
+                    primary.Status = "Under Testing";
+                    primary.IsOverallPass = null;
+                    primary.StartedAt = null;
+                    primary.CompletedAt = null;
+                    primary.StartedBy = null;
+                    primary.TestStartTime = null;
+                    primary.TestEndTime = null;
+                    primary.PerformedByName = null;
+                    primary.PerformedById = null;
+                    primary.ApprovedAt = null;
+                    primary.ApprovedById = null;
+                    primary.ApprovalHash = null;
+                    primary.Remarks = null;
+                    primary.ModifiedBy = loggedInUser.EmployeeID;
+                    primary.ModifiedOn = DateTime.UtcNow;
+
+                    if (ordered.Count > 1)
+                    {
+                        _db.TestResultHeaders.RemoveRange(ordered.Skip(1));
+                    }
+                }
+
+                await _db.SaveChangesAsync();
+            }
+
+            // 9. Reset Sample status
+            sample.SampleStatus = "Under Testing";
+            sample.ModifiedBy = loggedInUser.EmployeeID;
+            sample.ModifiedOn = DateTime.UtcNow;
+            await _db.SaveChangesAsync();
+
+            // 10. Re-populate clean parameter rows from the plan
+            var planIds = sample.TestPlans.Select(tp => tp.ID).ToList();
+            var reloadedHeadersCount = 0;
+            foreach (var planId in planIds)
+            {
+                var autoRes = await AutoCreateHeadersFromPlanAsync(planId);
+                reloadedHeadersCount += autoRes.HeadersCreated;
+            }
+
+            return new
+            {
+                Success = true,
+                Message = $"Reset test execution data for Sample {sample.SampleNo}. Clean parameters re-populated.",
+                HeadersReset = headers.Count,
+                SampleStatus = sample.SampleStatus
+            };
         }
     }
 }

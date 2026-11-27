@@ -24,7 +24,7 @@ namespace LIMSApi.ServiceWORepo
         // -------------------------------------------------------------
         // Save Complete Result Payload (General + Chemical)
         // -------------------------------------------------------------
-        Task SaveTestResult(TestResultSaveDto dto);
+        Task<List<SavedTestResultGroupDto>> SaveTestResult(TestResultSaveDto dto);
 
         // -------------------------------------------------------------
         // Update Single Parameter (Inline update)
@@ -94,6 +94,7 @@ namespace LIMSApi.ServiceWORepo
         // Auto-create TestResultHeaders from approved plan
         // -------------------------------------------------------------
         Task<AutoCreateHeadersResponse> AutoCreateHeadersFromPlanAsync(long planId);
+        Task<object> ResetSampleResultsAsync(long sampleId);
 
         // -------------------------------------------------------------
         // Update plan method / specification from result entry (reselect)

@@ -129,8 +129,34 @@ namespace LIMSApi.Dtos
         /// <summary>Date test was completed (formatted string)</summary>
         public string? DateOfTesting { get; set; }
 
+        /// <summary>
+        /// Specification conditions chosen on the result-entry screen for this test
+        /// (Dimensional Factor, Heat Treatment, Product Condition, Test Condition, Product Size, Orientation).
+        /// Empty when nothing was selected.
+        /// </summary>
+        public List<ReportDataCondition> Conditions { get; set; } = new();
+
         public List<ReportDataParameter> Parameters { get; set; } = new();
         public List<ReportDataImage> Images { get; set; } = new();
+
+        // Execution layout extra data (L1)
+        public string? StatementOfConformity { get; set; }
+        public string? DecisionRuleText { get; set; }
+        public List<ReportDataNote> Notes { get; set; } = new();
+    }
+
+    /// <summary>One label/text note or narrative from the execution layout.</summary>
+    public class ReportDataNote
+    {
+        public string Label { get; set; } = string.Empty;
+        public string Text { get; set; } = string.Empty;
+    }
+
+    /// <summary>One label/value pair of a selected specification condition.</summary>
+    public class ReportDataCondition
+    {
+        public string Label { get; set; } = string.Empty;
+        public string Value { get; set; } = string.Empty;
     }
 
     /// <summary>

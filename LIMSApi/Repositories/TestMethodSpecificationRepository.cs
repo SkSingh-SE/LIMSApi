@@ -130,13 +130,22 @@ namespace LIMSApi.Repositories
 
             if (!string.IsNullOrWhiteSpace(filter.searchTerm))
             {
-                var search = filter.searchTerm.Trim();
-                _query = _query.Where(x => (x.Name != null && x.Name.Contains(search))
-                                     || (x.StandardOrganizationName != null && x.StandardOrganizationName.Contains(search))
-                                     || (x.TestMethodStandard != null && x.TestMethodStandard.Contains(search))
-                                     || (x.DefaultVersion != null && x.DefaultVersion.Contains(search))
-                                     || (x.DefaultVersionYear != null && x.DefaultVersionYear.ToString()!.Contains(search))
-                                     || (x.IsDisabled ? "disabled" : "active").Contains(search));
+                var trimmed = filter.searchTerm.Trim();
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length > 0)
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        _query = _query.Where(x => (x.Name != null && x.Name.Contains(t))
+                                             || (x.DisplayTitle != null && x.DisplayTitle.Contains(t))
+                                             || (x.StandardOrganizationName != null && x.StandardOrganizationName.Contains(t))
+                                             || (x.TestMethodStandard != null && x.TestMethodStandard.Contains(t))
+                                             || (x.DefaultVersion != null && x.DefaultVersion.Contains(t))
+                                             || (x.DefaultVersionYear != null && x.DefaultVersionYear.ToString()!.Contains(t))
+                                             || (x.IsDisabled ? "disabled" : "active").Contains(t));
+                    }
+                }
             }
 
             if (filter.SortByColumn != null)
@@ -309,13 +318,22 @@ namespace LIMSApi.Repositories
 
             if (!string.IsNullOrWhiteSpace(searchTerm))
             {
-                var search = searchTerm.Trim();
-                query = query.Where(x => (x.TMSName != null && x.TMSName.Contains(search))
-                                      || (x.TMSStandard != null && x.TMSStandard.Contains(search))
-                                      || (x.TMSDisplayTitle != null && x.TMSDisplayTitle.Contains(search))
-                                      || (x.StandardOrgName != null && x.StandardOrgName.Contains(search))
-                                      || (x.VersionName != null && x.VersionName.Contains(search))
-                                      || (x.VersionYear != null && x.VersionYear.Contains(search)));
+                var trimmed = searchTerm.Trim();
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length > 0)
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        query = query.Where(x => (x.TMSName != null && x.TMSName.Contains(t))
+                                              || (x.TMSStandard != null && x.TMSStandard.Contains(t))
+                                              || (x.TMSPart != null && x.TMSPart.Contains(t))
+                                              || (x.TMSDisplayTitle != null && x.TMSDisplayTitle.Contains(t))
+                                              || (x.StandardOrgName != null && x.StandardOrgName.Contains(t))
+                                              || (x.VersionName != null && x.VersionName.Contains(t))
+                                              || (x.VersionYear != null && x.VersionYear.Contains(t)));
+                    }
+                }
             }
 
             var rawData = await query
@@ -727,13 +745,22 @@ namespace LIMSApi.Repositories
 
             if (!string.IsNullOrWhiteSpace(searchTerm))
             {
-                var search = searchTerm.Trim();
-                query = query.Where(x => (x.VersionName != null && x.VersionName.Contains(search))
-                                      || (x.SpecName != null && x.SpecName.Contains(search))
-                                      || (x.TestMethodStandard != null && x.TestMethodStandard.Contains(search))
-                                      || (x.SpecPart != null && x.SpecPart.Contains(search))
-                                      || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(search))
-                                      || (x.StandardOrgName != null && x.StandardOrgName.Contains(search)));
+                var trimmed = searchTerm.Trim();
+                var tokens = trimmed.Split(new[] { ' ', '-', '/', ',', ':', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tokens.Length > 0)
+                {
+                    foreach (var token in tokens)
+                    {
+                        var t = token;
+                        query = query.Where(x => (x.VersionName != null && x.VersionName.Contains(t))
+                                              || (x.SpecName != null && x.SpecName.Contains(t))
+                                              || (x.TestMethodStandard != null && x.TestMethodStandard.Contains(t))
+                                              || (x.SpecPart != null && x.SpecPart.Contains(t))
+                                              || (x.SpecDisplayTitle != null && x.SpecDisplayTitle.Contains(t))
+                                              || (x.StandardOrgName != null && x.StandardOrgName.Contains(t))
+                                              || (x.VersionYear != null && x.VersionYear.Contains(t)));
+                    }
+                }
             }
 
             var rawData = await query

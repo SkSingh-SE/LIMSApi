@@ -88,8 +88,8 @@ namespace LIMSApi.Controllers
         [RequirePermission(Permissions.Testing.SaveResult)]
         public async Task<IActionResult> SaveTestResult(TestResultSaveDto dto)
         {
-            await _service.SaveTestResult(dto);
-            return Ok(new { Success = true, Message = "Test saved successfully" });
+            var saved = await _service.SaveTestResult(dto);
+            return Ok(new { Success = true, Message = "Test saved successfully", Saved = saved });
         }
 
         // =============================================================
@@ -439,6 +439,14 @@ namespace LIMSApi.Controllers
         {
             await _service.SubmitForReportReview(sampleId);
             return Ok(new { message = "Submitted for report review successfully." });
+        }
+
+        [HttpPost("reset-sample-results/{sampleId}")]
+        [RequirePermission(Permissions.Testing.Perform)]
+        public async Task<IActionResult> ResetSampleResults(long sampleId)
+        {
+            var result = await _service.ResetSampleResultsAsync(sampleId);
+            return Ok(result);
         }
 
         [HttpPost("verification-list")]

@@ -129,23 +129,32 @@ namespace LIMSApi.Services
                     UploadReferenceID = model.UploadReferenceID,
                     File = model.File,
 
-                    DispatchModes = model.DispatchModes.Select(d => new SampleInwardDispatchMode
-                    {
-                        ID = d.ID,
-                        InwardID = d.InwardID,
-                        DispatchModeID = d.DispatchModeID
-                    }).ToList(),
+                    DispatchModes = (model.DispatchModes ?? Enumerable.Empty<DispatchModeDto>())
+                        .Where(d => d.DispatchModeID > 0)
+                        .GroupBy(d => d.DispatchModeID)
+                        .Select(g => g.Last())
+                        .Select(d => new SampleInwardDispatchMode
+                        {
+                            ID = d.ID,
+                            InwardID = d.InwardID,
+                            DispatchModeID = d.DispatchModeID
+                        }).ToList(),
 
-                    Contacts = model.Contacts.Select(c => new SampleInwardContactPerson
-                    {
-                        ContactID = c.ContactID,
-                        Name = c.Name,
-                        MobileNo = c.MobileNo,
-                        EmailId = c.EmailId,
-                        SendBill = c.SendBill,
-                        SendReport = c.SendReport,
-                        Selected = c.Selected
-                    }).ToList(),
+                    Contacts = (model.Contacts ?? Enumerable.Empty<ContactDto>())
+                        .GroupBy(c => c.ContactID > 0
+                            ? $"id:{c.ContactID}"
+                            : $"key:{(c.Name ?? "").Trim().ToLowerInvariant()}|{(c.EmailId ?? "").Trim().ToLowerInvariant()}")
+                        .Select(g => g.Last())
+                        .Select(c => new SampleInwardContactPerson
+                        {
+                            ContactID = c.ContactID,
+                            Name = c.Name,
+                            MobileNo = c.MobileNo,
+                            EmailId = c.EmailId,
+                            SendBill = c.SendBill,
+                            SendReport = c.SendReport,
+                            Selected = c.Selected
+                        }).ToList(),
 
                     Addresses = new List<SampleInwardAddressInfo>
                     {
@@ -207,11 +216,13 @@ namespace LIMSApi.Services
                         Length = s.Length,
 
                         AdditionalDetails = model.SampleAdditionalDetails
-                            .Where(a => a.SampleNo == s.SampleNo)
+                            .Where(a => a.SampleNo == s.SampleNo && !string.IsNullOrWhiteSpace(a.Label))
+                            .GroupBy(a => a.Label.Trim(), StringComparer.OrdinalIgnoreCase)
+                            .Select(g => g.Last())
                             .Select(a => new SampleAdditionalDetail
                             {
                                 SampleNo = $"{year}-{(nextSampleNumber + index):D6}",
-                                Label = a.Label,
+                                Label = a.Label.Trim(),
                                 Value = a.Value
                             }).ToList()
                     }).ToList()
@@ -408,7 +419,7 @@ namespace LIMSApi.Services
                 if (model.ID == 0)
                     throw new ArgumentException("SampleInward ID should not be empty!");
 
-                var entity = await _SampleInwardRepository.GetSampleInwardWithPlans(model.ID);
+                var entity = await _SampleInwardRepository.GetSampleInwardById(model.ID);
                 if (entity == null)
                     throw new Exception("Sample Inward not found");
 
@@ -459,9 +470,12 @@ namespace LIMSApi.Services
                     entity.UploadReferenceID = fileUploadResponse.ID;
                 }
 
-                // Sync DispatchModes
+                // Sync DispatchModes (deduplicated by DispatchModeID)
                 entity.DispatchModes.Clear();
-                foreach (var d in model.DispatchModes)
+                foreach (var d in (model.DispatchModes ?? Enumerable.Empty<DispatchModeDto>())
+                    .Where(x => x.DispatchModeID > 0)
+                    .GroupBy(x => x.DispatchModeID)
+                    .Select(g => g.Last()))
                 {
                     entity.DispatchModes.Add(new SampleInwardDispatchMode
                     {
@@ -470,9 +484,13 @@ namespace LIMSApi.Services
                     });
                 }
 
-                // Sync Contacts
+                // Sync Contacts (deduplicated by ContactID / Name+Email)
                 entity.Contacts.Clear();
-                foreach (var c in model.Contacts)
+                foreach (var c in (model.Contacts ?? Enumerable.Empty<ContactDto>())
+                    .GroupBy(x => x.ContactID > 0
+                        ? $"id:{x.ContactID}"
+                        : $"key:{(x.Name ?? "").Trim().ToLowerInvariant()}|{(x.EmailId ?? "").Trim().ToLowerInvariant()}")
+                    .Select(g => g.Last()))
                 {
                     entity.Contacts.Add(new SampleInwardContactPerson
                     {
@@ -556,10 +574,12 @@ namespace LIMSApi.Services
                         existingSample.ProductConditionID = s.ProductConditionID;
                         existingSample.ProductMasterID = s.ProductMasterID;
                         existingSample.ProductSizeMasterID = s.ProductSizeMasterID ?? s.ProductSizeID;
-                        existingSample.SpecificationGradeID = s.SpecificationGradeID;
+                        // The inward form does not carry the grades (they are set in the plan / on the result screen):
+                        // an empty value keeps the stored grade instead of wiping it on every inward edit.
+                        existingSample.SpecificationGradeID = s.SpecificationGradeID ?? existingSample.SpecificationGradeID;
                         existingSample.IsUnknownSample = s.IsUnknownSample;
-                        existingSample.AssignedGradeID = s.AssignedGradeID;
-                        existingSample.AssignedGradeNote = s.AssignedGradeNote;
+                        existingSample.AssignedGradeID = s.AssignedGradeID ?? existingSample.AssignedGradeID;
+                        existingSample.AssignedGradeNote = s.AssignedGradeNote ?? existingSample.AssignedGradeNote;
                         existingSample.ProductFormID = s.ProductFormID;
                         existingSample.SpecimenOrientationID = s.SpecimenOrientationID;
                         existingSample.TpiAgencyID = s.TpiAgencyID;
@@ -584,13 +604,20 @@ namespace LIMSApi.Services
                         }
 
                         existingSample.AdditionalDetails.Clear();
-                        foreach (var a in model.SampleAdditionalDetails.Where(a => a.SampleNo == s.SampleNo))
+                        var distinctExistingDetails = (model.SampleAdditionalDetails ?? Enumerable.Empty<SampleAdditionalDetailDto>())
+                            .Where(a => string.Equals(a.SampleNo?.Trim(), s.SampleNo?.Trim(), StringComparison.OrdinalIgnoreCase)
+                                     && !string.IsNullOrWhiteSpace(a.Label))
+                            .GroupBy(a => a.Label.Trim(), StringComparer.OrdinalIgnoreCase)
+                            .Select(g => g.Last())
+                            .ToList();
+
+                        foreach (var a in distinctExistingDetails)
                         {
                             existingSample.AdditionalDetails.Add(new SampleAdditionalDetail
                             {
                                 SampleNo = existingSample.SampleNo,
-                                Label = a.Label,
-                                Value = a.Value
+                                Label = a.Label.Trim(),
+                                Value = a.Value ?? string.Empty
                             });
                         }
 
@@ -655,13 +682,20 @@ namespace LIMSApi.Services
                             newSample.UploadReferenceID = fileUploadResponse.ID;
                         }
 
-                        foreach (var a in model.SampleAdditionalDetails.Where(a => a.SampleNo == s.SampleNo))
+                        var distinctNewDetails = (model.SampleAdditionalDetails ?? Enumerable.Empty<SampleAdditionalDetailDto>())
+                            .Where(a => string.Equals(a.SampleNo?.Trim(), s.SampleNo?.Trim(), StringComparison.OrdinalIgnoreCase)
+                                     && !string.IsNullOrWhiteSpace(a.Label))
+                            .GroupBy(a => a.Label.Trim(), StringComparer.OrdinalIgnoreCase)
+                            .Select(g => g.Last())
+                            .ToList();
+
+                        foreach (var a in distinctNewDetails)
                         {
                             newSample.AdditionalDetails.Add(new SampleAdditionalDetail
                             {
                                 SampleNo = newSampleNo,
-                                Label = a.Label,
-                                Value = a.Value
+                                Label = a.Label.Trim(),
+                                Value = a.Value ?? string.Empty
                             });
                         }
 
@@ -681,6 +715,46 @@ namespace LIMSApi.Services
                 await using var trx = await _context.Database.BeginTransactionAsync();
                 try
                 {
+                    // Delete existing child rows directly in SQL inside the transaction so they are never
+                    // tracked in ChangeTracker — otherwise _context.SampleInwards.Update(entity) runs
+                    // relationship fixup and flips Deleted children back to Modified, duplicating rows on every update.
+                    var existingSampleIds = entity.SampleDetails.Select(sd => sd.ID).Where(id => id > 0).ToList();
+                    if (existingSampleIds.Any())
+                    {
+                        await _context.SampleAdditionalDetails
+                            .Where(ad => existingSampleIds.Contains(ad.SampleID))
+                            .ExecuteDeleteAsync();
+                    }
+
+                    await _context.InwardDispatchModes
+                        .Where(d => d.InwardID == entity.ID)
+                        .ExecuteDeleteAsync();
+
+                    await _context.InwardContacts
+                        .Where(c => c.InwardID == entity.ID)
+                        .ExecuteDeleteAsync();
+
+                    await _context.InwardAddresses
+                        .Where(a => a.InwardID == entity.ID)
+                        .ExecuteDeleteAsync();
+
+                    var customerName = entity.Customer?.Name ?? "";
+                    entity.Customer = null;
+                    entity.PurchaseOrder = null;
+                    entity.FinancialYear = null;
+                    foreach (var sd in entity.SampleDetails)
+                    {
+                        sd.MetalClassification = null;
+                        sd.ProductCondition = null;
+                        sd.ProductMaster = null;
+                        sd.ProductSizeMaster = null;
+                        sd.SpecificationGrade = null;
+                        sd.AssignedGrade = null;
+                        sd.SpecimenOrientation = null;
+                        sd.ProductForm = null;
+                        sd.TestPlans = new List<SampleTestPlan>();
+                    }
+
                     await _SampleInwardRepository.UpdateSampleInward(entity);
                     _logger.LogInformation("SampleInward '{Case}' updated successfully.", entity.CaseNo);
                     foreach (var job in statusJobs)
@@ -703,7 +777,7 @@ namespace LIMSApi.Services
                         {
                             var emailBody = await _templateService.GetTemplateAsync(MessageTemplateKey.SAMPLE_INWARD_UPDATED, NotificationType.Email, new
                             {
-                                CustomerName = entity.Customer.Name,
+                                CustomerName = customerName,
                                 CaseNo = entity.CaseNo
                             });
                             await _emailService.SendEmailAsync(contact.EmailId, $"Sample Inward Completed - {entity.CaseNo}", emailBody);
@@ -822,8 +896,9 @@ namespace LIMSApi.Services
                     sample.ProductSizeMasterID = sampleDto.ProductSizeMasterID ?? sampleDto.ProductSizeID;
                     sample.SpecificationGradeID = sampleDto.SpecificationGradeID;
                     sample.IsUnknownSample = sampleDto.IsUnknownSample;
-                    sample.AssignedGradeID = sampleDto.AssignedGradeID;
-                    sample.AssignedGradeNote = sampleDto.AssignedGradeNote;
+                    // The plan form does not send the assigned grade (assign-grade / result screen set it): keep the stored one
+                    sample.AssignedGradeID = sampleDto.AssignedGradeID ?? sample.AssignedGradeID;
+                    sample.AssignedGradeNote = sampleDto.AssignedGradeNote ?? sample.AssignedGradeNote;
                     sample.ProductFormID = sampleDto.ProductFormID;
                     sample.SpecimenOrientationID = sampleDto.SpecimenOrientationID;
                     sample.Specimen = sampleDto.Specimen ?? sample.Specimen;
@@ -1317,6 +1392,9 @@ namespace LIMSApi.Services
                 StopReportReason = sampleInward.StopReportReason,
 
                 DispatchModes = sampleInward.DispatchModes
+                    .GroupBy(d => d.DispatchModeID)
+                    .Select(g => g.OrderByDescending(x => x.ID).First())
+                    .OrderBy(d => d.ID)
                     .Select(d => new DispatchModeDto
                     {
                         ID = d.ID,
@@ -1325,6 +1403,11 @@ namespace LIMSApi.Services
                     }).ToList(),
 
                 Contacts = sampleInward.Contacts
+                    .GroupBy(c => c.ContactID > 0
+                        ? $"id:{c.ContactID}"
+                        : $"key:{(c.Name ?? "").Trim().ToLowerInvariant()}|{(c.EmailId ?? "").Trim().ToLowerInvariant()}")
+                    .Select(g => g.OrderByDescending(x => x.ID).First())
+                    .OrderBy(c => c.ID)
                     .Select(c => new ContactDto
                     {
                         ContactID = c.ContactID,
@@ -1429,12 +1512,20 @@ namespace LIMSApi.Services
 
                 SampleAdditionalDetails = sampleInward.SampleDetails
                     .SelectMany(s => s.AdditionalDetails)
+                    .Where(a => !string.IsNullOrWhiteSpace(a.Label))
+                    .GroupBy(a => new
+                    {
+                        SampleNo = (a.SampleNo ?? string.Empty).Trim().ToUpperInvariant(),
+                        Label = a.Label.Trim().ToLowerInvariant()
+                    })
+                    .Select(g => g.OrderByDescending(x => x.ID).First())
+                    .OrderBy(a => a.ID)
                     .Select(a => new SampleAdditionalDetailDto
                     {
                         ID = a.ID,
                         SampleID = a.SampleID,
                         SampleNo = a.SampleNo,
-                        Label = a.Label,
+                        Label = a.Label.Trim(),
                         Value = a.Value
                     }).ToList(),
 
@@ -1897,12 +1988,20 @@ namespace LIMSApi.Services
 
                 SampleAdditionalDetails = sampleInward.SampleDetails
                     .SelectMany(s => s.AdditionalDetails)
+                    .Where(a => !string.IsNullOrWhiteSpace(a.Label))
+                    .GroupBy(a => new
+                    {
+                        SampleNo = (a.SampleNo ?? string.Empty).Trim().ToUpperInvariant(),
+                        Label = a.Label.Trim().ToLowerInvariant()
+                    })
+                    .Select(g => g.OrderByDescending(x => x.ID).First())
+                    .OrderBy(a => a.ID)
                     .Select(a => new SampleAdditionalDetailDto
                     {
                         ID = a.ID,
                         SampleID = a.SampleID,
                         SampleNo = a.SampleNo,
-                        Label = a.Label,
+                        Label = a.Label.Trim(),
                         Value = a.Value
                     }).ToList(),
 

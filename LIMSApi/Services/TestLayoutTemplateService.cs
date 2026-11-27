@@ -11,14 +11,17 @@ namespace LIMSApi.Services
     {
         private readonly ITestLayoutTemplateRepository _repository;
         private readonly ILogger<TestLayoutTemplateService> _logger;
+        private readonly IWebHostEnvironment _env;
         private LoggedInUserDTO loggedInUser;
 
         public TestLayoutTemplateService(
             ITestLayoutTemplateRepository repository,
-            ILogger<TestLayoutTemplateService> logger)
+            ILogger<TestLayoutTemplateService> logger,
+            IWebHostEnvironment env)
         {
             _repository = repository;
             _logger = logger;
+            _env = env;
             loggedInUser = LoggedInUserProvider.CurrentUser;
         }
 
@@ -41,16 +44,14 @@ namespace LIMSApi.Services
 
             await _repository.AddLayoutTemplate(model);
 
-            if (model.MappedLeafNodes != null && model.MappedLeafNodes.Any())
+            await SyncMappingsAsync(model, model.ID, isUpdate: false);
+
+            if (model.Status == LayoutStatus.Published)
             {
-                await _repository.SyncMappedLeafNodes(model.ID, model.MappedLeafNodes);
-            }
-            else if (model.MappedTestIDs != null && model.MappedTestIDs.Any())
-            {
-                await _repository.SyncMappedTests(model.ID, model.MappedTestIDs);
+                await _repository.SupersedeOtherRevisions(model);
             }
 
-            if (model.IsDefault)
+            if (model.IsDefault && model.Status == LayoutStatus.Published)
             {
                 await _repository.ResetDefaultLayouts(model.LaboratoryTestID, model.LaboratoryTestAnalysisTypeID, model.ID);
             }
@@ -80,6 +81,8 @@ namespace LIMSApi.Services
             existing.LaboratoryTestID = model.LaboratoryTestID;
             existing.LaboratoryTestSubGroupID = model.LaboratoryTestSubGroupID;
             existing.LaboratoryTestAnalysisTypeID = model.LaboratoryTestAnalysisTypeID;
+            existing.TestMethodSpecificationID = model.TestMethodSpecificationID;
+            existing.TestMethodName = model.TestMethodName;
             existing.LeafNode = model.LeafNode;
             existing.ApplyToLeaf = model.ApplyToLeaf;
             existing.SectionCount = model.SectionCount;
@@ -92,16 +95,14 @@ namespace LIMSApi.Services
 
             await _repository.UpdateLayoutTemplate(existing);
 
-            if (model.MappedLeafNodes != null)
+            await SyncMappingsAsync(model, existing.ID, isUpdate: true);
+
+            if (existing.Status == LayoutStatus.Published)
             {
-                await _repository.SyncMappedLeafNodes(existing.ID, model.MappedLeafNodes);
-            }
-            else if (model.MappedTestIDs != null)
-            {
-                await _repository.SyncMappedTests(existing.ID, model.MappedTestIDs);
+                await _repository.SupersedeOtherRevisions(existing);
             }
 
-            if (existing.IsDefault)
+            if (existing.IsDefault && existing.Status == LayoutStatus.Published)
             {
                 await _repository.ResetDefaultLayouts(existing.LaboratoryTestID, existing.LaboratoryTestAnalysisTypeID, existing.ID);
             }
@@ -134,9 +135,9 @@ namespace LIMSApi.Services
             return entity;
         }
 
-        public async Task<TestLayoutTemplate?> GetLayoutByHierarchy(long? testId, long? subGroupId, long? analysisTypeId, string? leafNode, long? testMethodId = null, string? testMethodName = null)
+        public async Task<TestLayoutTemplate?> GetLayoutByHierarchy(long? testId, long? subGroupId, long? analysisTypeId, string? leafNode, long? testMethodId = null, string? testMethodName = null, bool includeDrafts = false)
         {
-            var entity = await _repository.GetLayoutByTestHierarchy(testId, subGroupId, analysisTypeId, leafNode, testMethodId, testMethodName);
+            var entity = await _repository.GetLayoutByTestHierarchy(testId, subGroupId, analysisTypeId, leafNode, testMethodId, testMethodName, includeDrafts);
             if (entity != null)
             {
                 entity.MappedTestIDs = await _repository.GetMappedTestIds(entity.ID);
@@ -170,6 +171,47 @@ namespace LIMSApi.Services
 
             if (string.IsNullOrWhiteSpace(model.LayoutConfigJson))
                 throw new ArgumentException("Layout Configuration JSON is mandatory.");
+
+            if (string.IsNullOrWhiteSpace(model.Status))
+                model.Status = LayoutStatus.Published;
+            if (!LayoutStatus.All.Contains(model.Status))
+                throw new ArgumentException($"Invalid layout status '{model.Status}'. Allowed: {string.Join(", ", LayoutStatus.All)}.");
+        }
+
+        /// <summary>Mapping rows carry the layout's test method so method-level (Tier 1) resolution works for every mapped leaf.</summary>
+        private async Task SyncMappingsAsync(TestLayoutTemplate model, long templateId, bool isUpdate)
+        {
+            // Leaf-node sync only when leaf nodes are actually sent. An empty leaf list on update used to
+            // deactivate every mapping, including the primary test's own row; fall back to test-level sync instead.
+            if (model.MappedLeafNodes != null && model.MappedLeafNodes.Any())
+            {
+                var nodes = model.MappedLeafNodes.ToList();
+                // The layout's own target must stay mapped alongside the additional leaves
+                if (!model.IsGlobalDefault && model.LaboratoryTestID.HasValue && model.LaboratoryTestID.Value > 0
+                    && !nodes.Any(n => n.LaboratoryTestID == model.LaboratoryTestID.Value
+                                    && n.LaboratoryTestSubGroupID == model.LaboratoryTestSubGroupID
+                                    && n.LaboratoryTestAnalysisTypeID == model.LaboratoryTestAnalysisTypeID))
+                {
+                    nodes.Add(new TestLayoutTemplateMappingItemDto
+                    {
+                        LaboratoryTestID = model.LaboratoryTestID.Value,
+                        LaboratoryTestSubGroupID = model.LaboratoryTestSubGroupID,
+                        LaboratoryTestAnalysisTypeID = model.LaboratoryTestAnalysisTypeID,
+                        LeafNode = model.LeafNode
+                    });
+                }
+                foreach (var node in nodes)
+                {
+                    node.TestMethodSpecificationID ??= model.TestMethodSpecificationID;
+                    node.TestMethodName ??= string.IsNullOrWhiteSpace(model.TestMethodName) ? null : model.TestMethodName;
+                }
+                await _repository.SyncMappedLeafNodes(templateId, nodes);
+            }
+            else if (model.MappedTestIDs != null && (isUpdate || model.MappedTestIDs.Any()))
+            {
+                var methodName = string.IsNullOrWhiteSpace(model.TestMethodName) ? null : model.TestMethodName;
+                await _repository.SyncMappedTests(templateId, model.MappedTestIDs, model.TestMethodSpecificationID, methodName);
+            }
         }
 
         private static void EnrichSummaryFromConfig(TestLayoutTemplate model)
@@ -206,6 +248,43 @@ namespace LIMSApi.Services
             {
                 // Fallback to existing or 0 if JSON parse encounters partial malformed string
             }
+        }
+
+        public async Task<string> UploadLayoutImage(long id, IFormFile file)
+        {
+            if (file == null || file.Length == 0)
+                throw new ArgumentException("File is required and cannot be empty.");
+
+            if (file.Length > 10L * 1024 * 1024)
+                throw new ArgumentException("Image file size exceeds the 10 MB limit.");
+
+            // Centralized validation — extension check, blocked extensions, MIME match, magic bytes
+            var validationError = await FileUploadValidator.ValidateAsync(file);
+            if (validationError != null)
+                throw new ArgumentException(validationError);
+
+            var extension = Path.GetExtension(file.FileName)?.ToLowerInvariant();
+            if (string.IsNullOrEmpty(extension) || (extension != ".png" && extension != ".jpg" && extension != ".jpeg"))
+                throw new ArgumentException("Only PNG and JPG/JPEG image formats are allowed for layout sketches.");
+
+            var webRoot = _env.WebRootPath ?? Path.Combine(_env.ContentRootPath, "wwwroot");
+            var uploadDir = Path.Combine(webRoot, "Uploads", "layout-images");
+            if (!Directory.Exists(uploadDir))
+            {
+                Directory.CreateDirectory(uploadDir);
+            }
+
+            var fileName = $"layout_{id}_{Guid.NewGuid():N}{extension}";
+            var filePath = Path.Combine(uploadDir, fileName);
+
+            using (var stream = new FileStream(filePath, FileMode.Create))
+            {
+                await file.CopyToAsync(stream);
+            }
+
+            var relativeUrl = $"/Uploads/layout-images/{fileName}";
+            _logger.LogInformation("Layout image uploaded for layout ID {LayoutId}: {FileName}", id, fileName);
+            return relativeUrl;
         }
     }
 }

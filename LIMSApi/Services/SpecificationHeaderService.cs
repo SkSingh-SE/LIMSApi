@@ -20,7 +20,7 @@ namespace LIMSApi.Services
             _context = context;
         }
 
-        private void ValidateSpecificationLines(SpecificationHeader model)
+        private async Task ValidateSpecificationLinesAsync(SpecificationHeader model)
         {
             foreach (var grade in model.Grades)
             {
@@ -31,7 +31,52 @@ namespace LIMSApi.Services
                     if (line.MinValue.HasValue && line.MaxValue.HasValue && line.MinValue > line.MaxValue)
                         throw new ArgumentException($"Min Value cannot be greater than Max Value in grade '{grade.Grade}'.");
                 }
+
+                // Two lines with the same configuration would give one parameter two possible limits on the result screen
+                var duplicate = grade.SpecificationLines
+                    .GroupBy(DuplicateKey)
+                    .FirstOrDefault(g => g.Count() > 1);
+                if (duplicate != null)
+                {
+                    var first = duplicate.First();
+                    var parameterName = await _context.ParameterMasters
+                        .Where(p => p.ID == first.ParameterID)
+                        .Select(p => p.Name)
+                        .FirstOrDefaultAsync() ?? $"#{first.ParameterID}";
+                    throw new ArgumentException(
+                        $"Grade '{grade.Grade}' has {duplicate.Count()} identical lines for parameter '{parameterName}' "
+                        + "(same test, size band, heat treatment, product condition, test condition, product size, orientation and method). "
+                        + "Remove or change the duplicate line.");
+                }
             }
+        }
+
+        /// <summary>
+        /// Identity of a line for the duplicate check: everything that decides when the line applies. Limits, notes and
+        /// equations are deliberately not part of it (same configuration with a different limit is the conflict).
+        /// </summary>
+        internal static string DuplicateKey(SpecificationLine l)
+        {
+            static string Num(decimal? v) => v.HasValue ? v.Value.ToString("G29", System.Globalization.CultureInfo.InvariantCulture) : "";
+            var methods = string.Join(",", l.TestMethodMappings
+                .Select(m => m.TestMethodSpecificationID)
+                .Where(id => id > 0)
+                .Distinct()
+                .OrderBy(id => id));
+            return string.Join("|",
+                (l.Type ?? "").Trim().ToLowerInvariant(),
+                l.ParameterID,
+                l.LaboratoryTestID,
+                l.DimensionalFactorID,
+                (l.LowerLimitValue ?? "").Trim(), Num(l.LowerLimitDecimalValue),
+                (l.UpperLimitValue ?? "").Trim(), Num(l.UpperLimitDecimalValue),
+                l.HeatTreatmentID,
+                l.ProductConditionID1,
+                l.ProductConditionID2,
+                (l.TestCondition ?? "").Trim().ToLowerInvariant(),
+                l.ProductSizeMasterID,
+                l.SpecimenOrientationID,
+                methods);
         }
 
         /// <summary>
@@ -86,7 +131,7 @@ namespace LIMSApi.Services
             if (string.IsNullOrWhiteSpace(model.AliasName))
                 throw new ArgumentException("SpecificationHeader name should not be empty!");
 
-            ValidateSpecificationLines(model);
+            await ValidateSpecificationLinesAsync(model);
             await RoundLinesToParameterPrecisionAsync(model);
 
             bool exists = await _specificationRepo.ExistsByNameAndVersion(model.AliasName, model.Version);
@@ -103,7 +148,7 @@ namespace LIMSApi.Services
             if (model.ID == 0)
                 throw new ArgumentException("SpecificationHeader ID should not be empty!");
 
-            ValidateSpecificationLines(model);
+            await ValidateSpecificationLinesAsync(model);
             await RoundLinesToParameterPrecisionAsync(model);
 
             bool exists = await _specificationRepo.ExistsByNameAndVersion(model.AliasName, model.Version, model.ID);
@@ -168,6 +213,11 @@ namespace LIMSApi.Services
                 existingGrade.UNSSteelNumber = grade.UNSSteelNumber;
                 existingGrade.MetalClassificationID = grade.MetalClassificationID;
                 existingGrade.IdentifierValuesJson = grade.IdentifierValuesJson;
+
+                // Lazy loading: the client never loaded this grade's lines, so the payload has none.
+                // Keep the saved lines exactly as they are (never treat "not loaded" as "deleted").
+                if (!grade.LinesLoaded)
+                    continue;
 
                 // Remove missing lines (only check lines with real IDs from payload, ignore new lines with ID=0)
                 var incomingLineIds = grade.SpecificationLines.Where(y => y.ID > 0).Select(y => y.ID).ToHashSet();
@@ -355,6 +405,30 @@ namespace LIMSApi.Services
                 throw new InvalidOperationException("SpecificationHeader not found!");
 
             return classification;
+        }
+
+        /// <summary>
+        /// Header, header parameters and grades WITHOUT specification lines. Each grade carries
+        /// LinesLoaded = false and its saved LineCount; the client loads lines per grade on demand.
+        /// </summary>
+        public async Task<SpecificationHeader> GetSpecificationHeaderSummary(long id)
+        {
+            var header = await _specificationRepo.GetSpecificationHeaderSummaryById(id);
+            if (header == null)
+                throw new InvalidOperationException("SpecificationHeader not found!");
+
+            var counts = await _specificationRepo.GetLineCountsByGrade(id);
+            foreach (var grade in header.Grades)
+            {
+                grade.LinesLoaded = false;
+                grade.LineCount = counts.TryGetValue(grade.ID, out var c) ? c : 0;
+            }
+            return header;
+        }
+
+        public async Task<List<SpecificationLine>> GetGradeSpecificationLines(long gradeId)
+        {
+            return await _specificationRepo.GetGradeSpecificationLines(gradeId);
         }
 
         public async Task<PagedResponse<object>> FetchSpecificationHeaderList(PageFilter filter)

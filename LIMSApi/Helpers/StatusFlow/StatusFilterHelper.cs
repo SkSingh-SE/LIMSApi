@@ -1,4 +1,4 @@
-﻿using LIMSApi.Helpers.StatusFlow.Extensions;
+using LIMSApi.Helpers.StatusFlow.Extensions;
 using LIMSApi.Services;
 
 namespace LIMSApi.Helpers.StatusFlow
@@ -16,7 +16,10 @@ namespace LIMSApi.Helpers.StatusFlow
                     GetByPriority(4),
 
                 WorkflowListType.Testing =>
-                    GetByPriority(5, 6, 7, 99),
+                    GetByPriority(5, 6, 7, 99)
+                        .Concat(new[] { "UNDER_TESTING" })
+                        .Distinct()
+                        .ToList(),
 
                 WorkflowListType.Reporting =>
                     GetByPriority(6, 7, 99),

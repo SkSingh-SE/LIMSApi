@@ -107,6 +107,9 @@ namespace LIMSApi.Models
         // ----- Formula Version Tracking -----
         public int? FormulaVersion { get; set; }
 
+        // ----- Specimen this row belongs to (0 = S1, 1 = S2, ...). NULL = saved before this column existed. -----
+        public int? SpecimenIndex { get; set; }
+
         // ----- Optimistic Concurrency Token -----
         [Timestamp]
         public byte[]? RowVersion { get; set; }
