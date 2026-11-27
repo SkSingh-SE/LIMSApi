@@ -386,14 +386,35 @@ namespace LIMSApi.ServiceWORepo
                 }
 
                 // Save parameter values.
-                // Rows with a known ID are updated. Rows with ID 0 (added on the screen) or an ID that is not in
-                // this header are always inserted, so a row added by the user is never dropped and never written
-                // over another row. The saved IDs are returned in payload order so the screen can keep them.
+                // Rows with a known ID are updated. When a row arrives with ID 0 (e.g. newly expanded
+                // specimen row on screen), first match an unclaimed existing row for the same
+                // (ParameterID, SpecimenIndex) so duplicate specimen rows with null values are never orphaned.
                 var savedRows = new List<TestResultParameter>();
                 var textResultIds = await LoadTextResultParameterIdsAsync(g.Parameters.Select(x => x.ParameterID));
                 foreach (var p in g.Parameters)
                 {
-                    TestResultParameter? param = p.Id > 0 ? header.Parameters.FirstOrDefault(x => x.ID == p.Id) : null;
+                    var targetSpecIdx = p.SpecimenIndex.HasValue ? Math.Max(0, p.SpecimenIndex.Value) : 0;
+                    TestResultParameter? param = p.Id > 0
+                        ? header.Parameters.FirstOrDefault(x => x.ID == p.Id)
+                        : null;
+                    if (param == null)
+                    {
+                        if (p.ParameterID > 0)
+                        {
+                            param = header.Parameters.FirstOrDefault(x =>
+                                !savedRows.Contains(x) &&
+                                x.ParameterID == p.ParameterID &&
+                                (x.SpecimenIndex ?? 0) == targetSpecIdx);
+                        }
+                        else if (!string.IsNullOrWhiteSpace(p.ParameterName))
+                        {
+                            param = header.Parameters.FirstOrDefault(x =>
+                                !savedRows.Contains(x) &&
+                                x.ParameterID == 0 &&
+                                string.Equals(x.ParameterName?.Trim(), p.ParameterName.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                                (x.SpecimenIndex ?? 0) == targetSpecIdx);
+                        }
+                    }
                     bool isExistingRow = param != null;
 
                     if (param == null)
@@ -449,8 +470,15 @@ namespace LIMSApi.ServiceWORepo
 
                     // CRITICAL #3: Allow value==0 (valid for chemical trace elements)
                     // Only block null values for completed tests, not zero
+                    var lowerParamName = (param.ParameterName ?? p.ParameterName ?? string.Empty).Trim().ToLowerInvariant();
                     bool isTextParam = (param.ParameterType != null && (param.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || param.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
-                        || textResultIds.Contains(param.ParameterID);
+                        || textResultIds.Contains(param.ParameterID)
+                        || param.ParameterID == 0
+                        || lowerParamName.Contains("specimen type")
+                        || lowerParamName.Contains("type of specimen")
+                        || lowerParamName.Contains("specimen size")
+                        || lowerParamName.Contains("size of specimen")
+                        || lowerParamName.Contains("location of fracture");
                     if (header.Status == "Completed" && (isTextParam ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(param.ResultStatus)) : p.Value == null))
                         throw new InvalidOperationException($"Parameter '{p.ParameterName}' must have a value after test completion.");
 
@@ -2474,6 +2502,75 @@ namespace LIMSApi.ServiceWORepo
                 sl.LaboratoryTestID.HasValue
                 && (targetLabTestIds.Contains(sl.LaboratoryTestID.Value) || targetSubGroupIds.Contains(sl.LaboratoryTestID.Value));
 
+            // 2b. Check active published Template-Configured layout for this test/subgroup.
+            // When a published layout defines Template Configured parameter rows (both dbMasterId rows
+            // and custom manual-entry rows such as "Location of Fracture"), seed those rows so every
+            // configured row renders as an editable input even before LaboratoryTestSubGroupParameters exist.
+            var templateConfiguredRows = new List<(long? MasterId, string Label, string Unit, string InputType)>();
+            if (targetSubGroupIds.Any() || targetLabTestIds.Any())
+            {
+                var publishedLayouts = await _db.TestLayoutTemplates
+                    .Where(t => t.IsActive && t.Status == "Published" && (
+                        (t.LaboratoryTestSubGroupID.HasValue && targetSubGroupIds.Contains(t.LaboratoryTestSubGroupID.Value)) ||
+                        (t.LaboratoryTestID.HasValue && targetLabTestIds.Contains(t.LaboratoryTestID.Value))))
+                    .OrderByDescending(t => t.LaboratoryTestSubGroupID.HasValue && targetSubGroupIds.Contains(t.LaboratoryTestSubGroupID.Value))
+                    .ThenByDescending(t => t.IsDefault)
+                    .ThenByDescending(t => t.ID)
+                    .Select(t => t.LayoutConfigJson)
+                    .FirstOrDefaultAsync();
+
+                if (!string.IsNullOrWhiteSpace(publishedLayouts))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(publishedLayouts);
+                        if (doc.RootElement.TryGetProperty("sections", out var secs) && secs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        {
+                            foreach (var sec in secs.EnumerateArray())
+                            {
+                                if (sec.TryGetProperty("config", out var cfg) && cfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                {
+                                    if (cfg.TryGetProperty("enabled", out var en) && en.ValueKind == System.Text.Json.JsonValueKind.False)
+                                        continue;
+                                    var sType = sec.TryGetProperty("type", out var tp) ? (tp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                    if (sType is not ("parameter" or "param" or "specimen" or "spm"))
+                                        continue;
+                                    var dm = cfg.TryGetProperty("sectionDataMode", out var dmp) ? (dmp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                    if (dm is not ("template" or "template_configured"))
+                                        continue;
+                                    if (cfg.TryGetProperty("tableRows", out var tRows) && tRows.ValueKind == System.Text.Json.JsonValueKind.Array)
+                                    {
+                                        foreach (var r in tRows.EnumerateArray())
+                                        {
+                                            if (r.TryGetProperty("visible", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.False)
+                                                continue;
+                                            var bindMode = r.TryGetProperty("bindingMode", out var bm) ? (bm.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                            if (bindMode == "static")
+                                                continue;
+                                            long? masterId = null;
+                                            if (r.TryGetProperty("dbMasterId", out var mid) && mid.ValueKind == System.Text.Json.JsonValueKind.Number && mid.TryGetInt64(out var idVal) && idVal > 0)
+                                                masterId = idVal;
+                                            var lbl = r.TryGetProperty("label", out var lp) ? (lp.GetString() ?? "").Trim() : "";
+                                            var unit = r.TryGetProperty("unit", out var up) ? (up.GetString() ?? "").Trim() : "";
+                                            var inputType = r.TryGetProperty("inputType", out var itp) ? (itp.GetString() ?? "").Trim() : "";
+                                            if (masterId.HasValue || !string.IsNullOrWhiteSpace(lbl))
+                                            {
+                                                bool already = masterId.HasValue
+                                                    ? templateConfiguredRows.Any(x => x.MasterId == masterId)
+                                                    : templateConfiguredRows.Any(x => !x.MasterId.HasValue && string.Equals(x.Label, lbl, StringComparison.OrdinalIgnoreCase));
+                                                if (!already)
+                                                    templateConfiguredRows.Add((masterId, lbl, unit == "—" ? "" : unit, inputType));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { /* ignore malformed JSON */ }
+                }
+            }
+
             if (labTestSubGroupParams.Any())
             {
                 // The parameters configured on the test are the source of truth; spec lines only supply their limits
@@ -2491,6 +2588,41 @@ namespace LIMSApi.ServiceWORepo
                     AddParameterRow(group.First().Parameter!, group.OrderBy(sl => sl.ID).ToList(), true);
                 }
             }
+            else if (templateConfiguredRows.Any())
+            {
+                // Published Template Configured layout defines the exact rows for this test
+                var masterIds = templateConfiguredRows.Where(x => x.MasterId.HasValue).Select(x => x.MasterId!.Value).Distinct().ToList();
+                var templateMasters = masterIds.Any()
+                    ? await _db.ParameterMasters
+                        .Include(pm => pm.ParameterUnit)
+                        .Where(pm => masterIds.Contains(pm.ID))
+                        .ToDictionaryAsync(pm => pm.ID)
+                    : new Dictionary<long, ParameterMaster>();
+
+                foreach (var row in templateConfiguredRows)
+                {
+                    if (row.MasterId.HasValue)
+                    {
+                        if (!templateMasters.TryGetValue(row.MasterId.Value, out var pm) || result.Any(r => r.ParameterID == pm.ID)) continue;
+                        AddParameterRow(pm, linesByParam.TryGetValue(pm.ID, out var own) ? own : new List<SpecificationLine>(), true);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(row.Label) && !result.Any(r => r.ParameterID == 0 && string.Equals(r.ParameterName, row.Label, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        result.Add(new TestResultParameter
+                        {
+                            ParameterID = 0,
+                            ParameterName = row.Label,
+                            Unit = row.Unit,
+                            Value = null,
+                            IsAdditional = false,
+                            ParameterType = string.Equals(row.InputType, "Decimal", StringComparison.OrdinalIgnoreCase) || string.Equals(row.InputType, "Number", StringComparison.OrdinalIgnoreCase)
+                                ? "Quantitative"
+                                : "Qualitative",
+                            IsReportable = true
+                        });
+                    }
+                }
+            }
             else
             {
                 // No parameters configured in the test master: use the grade lines of this test, else the unassigned ones
@@ -2498,6 +2630,30 @@ namespace LIMSApi.ServiceWORepo
                 if (!applicableSpecLines.Any())
                 {
                     applicableSpecLines = specLines.Where(sl => !sl.LaboratoryTestID.HasValue).ToList();
+
+                    // When falling back to unassigned grade lines (e.g. Brinell Hardness Test on a multi-test grade
+                    // like ASTM A335 P91 that contains Tensile + Brinell + Vickers + Rockwell lines), narrow strictly
+                    // to the domain keyword of this test/subgroup so unrelated parameters are not polluted into the test.
+                    var testContext = $"{labTestName} {subGroup?.Name} {labTest?.Name}".ToLowerInvariant();
+                    var domainKeywords = new[]
+                    {
+                        "brinell", "vickers", "rockwell", "knoop", "shore", "micro-hardness", "microhardness",
+                        "charpy", "izod", "impact", "bend", "flattening", "flaring", "tensile", "hardness"
+                    };
+                    foreach (var kw in domainKeywords)
+                    {
+                        if (!testContext.Contains(kw)) continue;
+                        var matchedByDomain = applicableSpecLines
+                            .Where(sl => sl.Parameter != null &&
+                                !string.IsNullOrWhiteSpace(sl.Parameter.Name) &&
+                                sl.Parameter.Name.ToLowerInvariant().Contains(kw))
+                            .ToList();
+                        if (matchedByDomain.Any())
+                        {
+                            applicableSpecLines = matchedByDomain;
+                            break;
+                        }
+                    }
                 }
 
                 foreach (var group in applicableSpecLines.Where(sl => sl.Parameter != null).GroupBy(sl => sl.ParameterID!.Value))
@@ -2971,17 +3127,40 @@ namespace LIMSApi.ServiceWORepo
                 else
                 {
                     var textResultIds = await LoadTextResultParameterIdsAsync(paramsToValidate.Select(x => x.ParameterID));
-                    var missingValues = paramsToValidate.Where(p =>
+                    bool HasRecordedValue(TestResultParameter p)
                     {
+                        var lowerName = (p.ParameterName ?? "").Trim().ToLowerInvariant();
                         bool isText = (p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
-                            || textResultIds.Contains(p.ParameterID);
+                            || textResultIds.Contains(p.ParameterID)
+                            || p.ParameterID == 0
+                            || lowerName.Contains("specimen type")
+                            || lowerName.Contains("type of specimen")
+                            || lowerName.Contains("specimen size")
+                            || lowerName.Contains("size of specimen")
+                            || lowerName.Contains("location of fracture");
                         return isText
-                            ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(p.ResultStatus))
-                            : (p.Value == null);
-                    }).ToList();
-                    if (missingValues.Any())
+                            ? (p.Value != null || !string.IsNullOrWhiteSpace(p.Remarks) || !string.IsNullOrWhiteSpace(p.ResultStatus))
+                            : (p.Value != null);
+                    }
+
+                    // Validate per unique (ParameterID, Name-for-custom, SpecimenIndex) slot so a legacy duplicate row with null value
+                    // cannot block completion when the same specimen slot already has a recorded value.
+                    var missingSlots = paramsToValidate
+                        .GroupBy(p => new
+                        {
+                            p.ParameterID,
+                            CustomKey = p.ParameterID > 0 ? string.Empty : (p.ParameterName ?? string.Empty).Trim().ToLowerInvariant(),
+                            SpecIdx = p.SpecimenIndex ?? 0
+                        })
+                        .Where(grp => !grp.Any(HasRecordedValue))
+                        .Select(grp => grp.First().ParameterName)
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    if (missingSlots.Any())
                     {
-                        var missingNames = string.Join(", ", missingValues.Select(p => p.ParameterName));
+                        var missingNames = string.Join(", ", missingSlots);
                         throw new InvalidOperationException($"Cannot complete test. The following parameters have not been recorded: {missingNames}. All parameters must have recorded values before completing test.");
                     }
                 }
