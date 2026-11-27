@@ -2871,20 +2871,119 @@ namespace LIMSApi.ServiceWORepo
                 if (header.Status != "Started" && header.Status != "In-Progress" && header.Status != "In Progress")
                     throw new InvalidOperationException($"Cannot complete test in '{header.Status}' status. Only 'Started' or 'In-Progress' tests can be completed.");
 
-                // Validate parameter values completeness
-                var textResultIds = await LoadTextResultParameterIdsAsync(header.Parameters.Select(x => x.ParameterID));
-                var missingValues = header.Parameters.Where(p =>
+                // Validate parameter values completeness (scoped to active layout when Template Configured or Reading-grid layout)
+                var hasRecordedReadings = await _db.TestResultReadings
+                    .AnyAsync(r => r.TestResultHeaderID == header.ID && !r.IsVoided);
+
+                var paramsToValidate = header.Parameters.ToList();
+                bool isReadingOnlyLayout = false;
+
+                string? layoutJson = header.LayoutSnapshotJson;
+                if (string.IsNullOrWhiteSpace(layoutJson) && header.LayoutTemplateId.HasValue)
                 {
-                    bool isText = (p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
-                        || textResultIds.Contains(p.ParameterID);
-                    return isText
-                        ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(p.ResultStatus))
-                        : (p.Value == null);
-                }).ToList();
-                if (missingValues.Any())
+                    layoutJson = await _db.TestLayoutTemplates
+                        .Where(t => t.ID == header.LayoutTemplateId.Value)
+                        .Select(t => t.LayoutConfigJson)
+                        .FirstOrDefaultAsync();
+                }
+
+                if (!string.IsNullOrWhiteSpace(layoutJson))
                 {
-                    var missingNames = string.Join(", ", missingValues.Select(p => p.ParameterName));
-                    throw new InvalidOperationException($"Cannot complete test. The following parameters have not been recorded: {missingNames}. All parameters must have recorded values before completing test.");
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(layoutJson);
+                        if (doc.RootElement.TryGetProperty("sections", out var secs) && secs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        {
+                            bool hasParamOrSpm = false;
+                            bool hasReadingOrLoc = false;
+                            var templateRowIds = new HashSet<long>();
+                            var templateRowNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            bool isTemplateMode = false;
+
+                            foreach (var sec in secs.EnumerateArray())
+                            {
+                                if (sec.TryGetProperty("config", out var cfg) && cfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                {
+                                    if (cfg.TryGetProperty("enabled", out var en) && en.ValueKind == System.Text.Json.JsonValueKind.False)
+                                        continue;
+                                }
+                                var sType = sec.TryGetProperty("type", out var tp) ? (tp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                if (sType is "parameter" or "param" or "specimen" or "spm")
+                                {
+                                    hasParamOrSpm = true;
+                                    if (sec.TryGetProperty("config", out var secCfg) && secCfg.ValueKind == System.Text.Json.JsonValueKind.Object)
+                                    {
+                                        var dm = secCfg.TryGetProperty("sectionDataMode", out var dmp) ? (dmp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+                                        if (dm is "template" or "template_configured")
+                                        {
+                                            isTemplateMode = true;
+                                            if (secCfg.TryGetProperty("tableRows", out var tRows) && tRows.ValueKind == System.Text.Json.JsonValueKind.Array)
+                                            {
+                                                foreach (var r in tRows.EnumerateArray())
+                                                {
+                                                    if (r.TryGetProperty("visible", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.False) continue;
+                                                    if (r.TryGetProperty("dbMasterId", out var mid) && mid.ValueKind == System.Text.Json.JsonValueKind.Number && mid.TryGetInt64(out var idVal))
+                                                        templateRowIds.Add(idVal);
+                                                    if (r.TryGetProperty("dbMasterName", out var mn) && mn.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(mn.GetString()))
+                                                        templateRowNames.Add(mn.GetString()!.Trim());
+                                                    if (r.TryGetProperty("label", out var lbl) && lbl.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(lbl.GetString()))
+                                                        templateRowNames.Add(lbl.GetString()!.Trim());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (sType is "reading" or "location" or "loc" or "traverse" or "case_depth")
+                                {
+                                    hasReadingOrLoc = true;
+                                }
+                            }
+
+                            if (!hasParamOrSpm && hasReadingOrLoc)
+                            {
+                                isReadingOnlyLayout = true;
+                            }
+                            else if (isTemplateMode && (templateRowIds.Count > 0 || templateRowNames.Count > 0))
+                            {
+                                var scoped = header.Parameters.Where(p =>
+                                    templateRowIds.Contains(p.ParameterID) ||
+                                    (!string.IsNullOrWhiteSpace(p.ParameterName) && templateRowNames.Contains(p.ParameterName.Trim()))).ToList();
+                                if (scoped.Any())
+                                    paramsToValidate = scoped;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed layout JSON and fall back to default validation
+                    }
+                }
+
+                if (isReadingOnlyLayout)
+                {
+                    var hasAnyRecordedParam = header.Parameters.Any(p =>
+                        p.Value != null || !string.IsNullOrWhiteSpace(p.Remarks) || !string.IsNullOrWhiteSpace(p.ResultStatus));
+                    if (!hasRecordedReadings && !hasAnyRecordedParam)
+                    {
+                        throw new InvalidOperationException("Cannot complete test. Please record readings before completing the test.");
+                    }
+                }
+                else
+                {
+                    var textResultIds = await LoadTextResultParameterIdsAsync(paramsToValidate.Select(x => x.ParameterID));
+                    var missingValues = paramsToValidate.Where(p =>
+                    {
+                        bool isText = (p.ParameterType != null && (p.ParameterType.Equals("Qualitative", StringComparison.OrdinalIgnoreCase) || p.ParameterType.Equals("Reported", StringComparison.OrdinalIgnoreCase)))
+                            || textResultIds.Contains(p.ParameterID);
+                        return isText
+                            ? (p.Value == null && string.IsNullOrWhiteSpace(p.Remarks) && string.IsNullOrWhiteSpace(p.ResultStatus))
+                            : (p.Value == null);
+                    }).ToList();
+                    if (missingValues.Any())
+                    {
+                        var missingNames = string.Join(", ", missingValues.Select(p => p.ParameterName));
+                        throw new InvalidOperationException($"Cannot complete test. The following parameters have not been recorded: {missingNames}. All parameters must have recorded values before completing test.");
+                    }
                 }
 
                 // --- Preparation Validation ---
